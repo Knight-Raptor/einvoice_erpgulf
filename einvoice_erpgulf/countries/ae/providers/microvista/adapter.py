@@ -5,7 +5,16 @@ E-Invoice Provider Settings, Auth Type "api_key":
     API Secret     -> x-secretKey
     Client ID      -> x-clientCode
     Participant ID -> TIN (falls back to the first 10 digits of TRN)
-    Base URL       -> sent by Microvista by email
+    Base URL       -> per environment, sent by Microvista
+
+Behaviour seen on Microvista's sandbox (documented by the open-source
+wahni-green/uae_compliance project, Oct 2026), where it differs from the doc:
+- the auth token lives 360 *seconds*, not minutes;
+- a reused invoice number answers statusCode 3 "... already exists", including
+  when our first attempt reached Microvista but its answer did not reach us;
+- PINT-AE rule failures arrive later, as a failed status plus get-invoice-errors;
+- self-billing (389 / 261) is stored as a standard invoice, so it is refused here;
+- there is no XML / PDF download and no accept / dispute for received invoices.
 """
 
 import json
@@ -13,25 +22,25 @@ import json
 import frappe
 import requests
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import add_days, cint, getdate, now_datetime, today
 
 from einvoice_erpgulf.core.base import BaseAdapter
 from einvoice_erpgulf.countries.ae.profile import tin_from_trn
 from einvoice_erpgulf.countries.ae.providers.microvista import invoice_json
 
-# ponytail: the doc shows /api/einvoice/v{version}/ without saying which version; confirm with Microvista.
 API_VERSION = "1"
-TOKEN_TTL_SEC = 350 * 60  # Microvista tokens live 360 minutes; refresh 10 minutes early
+TOKEN_TTL_SEC = 5 * 60  # token lives 6 minutes; renew a minute early
 TIMEOUT = 60
+PAGE_SIZE = 100
+INBOUND_DAYS = 30
+WEBHOOK_HEADER = "X-ERPNext-Webhook-Key"
+DUPLICATE_MESSAGE = "already exists"
+C2_ERROR_CODE = 3  # failed at Microvista before submission: the only state delete-invoice accepts
 
-# Microvista "invoicestatus" text -> the app's custom_reporting_status
-STATUS_PREFIXES = (
-	("delivered successfully", "reported"),
-	("failed", "rejected"),
-	("withdrawal successful", "withdrawn"),
-	("withdrawal requested", "pending"),
-	("waiting", "pending"),
-)
+# invoicestatuscode -> custom_reporting_status
+FAILED_CODES = (3, 4, 5, 6)
+WITHDRAWN_CODE = 9
+DELIVERED_CODE = 200
 
 
 class MicrovistaAdapter(BaseAdapter):
@@ -40,7 +49,7 @@ class MicrovistaAdapter(BaseAdapter):
 	ATTACH_DOCUMENTS_IN_SYNC = False
 	FINAL_REPORTING_STATUSES = ("reported", "rejected", "withdrawn")
 
-	# ---------------------------------------------------------------- auth
+	# ---------------------------------------------------------------- connection
 	def _tin(self):
 		tin = (self.settings.participant_id or "").strip() or tin_from_trn(self.settings.trn)
 		if not tin:
@@ -64,8 +73,8 @@ class MicrovistaAdapter(BaseAdapter):
 			frappe.throw(_("Enter the Base URL on E-Invoice Provider Settings {0}.").format(self.settings.name))
 		return f"{base_url}{path}"
 
-	def _einvoice_url(self, endpoint):
-		return self._url(f"/api/einvoice/v{API_VERSION}/{endpoint}")
+	def _einvoice_path(self, endpoint):
+		return f"/api/einvoice/v{API_VERSION}/{endpoint}"
 
 	def _fetch_token(self):
 		api_secret, secret_key, _client_code = self._credentials()
@@ -75,10 +84,10 @@ class MicrovistaAdapter(BaseAdapter):
 			timeout=TIMEOUT,
 		)
 		body = _json(response)
-		data = body.get("data") if isinstance(body, dict) else None
-		token = data.get("access_token") if isinstance(data, dict) else None
+		data = body.get("data") if isinstance(body.get("data"), dict) else {}
+		token = data.get("access_token")
 		if not token:
-			frappe.throw(_("Microvista did not issue a token: {0}").format(body.get("message") if isinstance(body, dict) else response.text))
+			frappe.throw(_("Microvista did not issue a token: {0}").format(body.get("message") or response.text))
 		self.set_cached_token(token, TOKEN_TTL_SEC)
 		return token
 
@@ -88,21 +97,34 @@ class MicrovistaAdapter(BaseAdapter):
 		return {
 			**(extra or {}),
 			"Content-Type": "application/json",
-			"X-Connector-Auth-Token": token,
-			# ponytail: the doc names both X-Connector-Auth-Token and "Bearer"; send both until Microvista confirms.
 			"Authorization": f"Bearer {token}",
+			# Named in the API doc's header table; the sandbox works with Bearer alone.
+			"X-Connector-Auth-Token": token,
 			"x-apiSecret": api_secret,
 			"x-secretKey": secret_key,
 			"x-clientCode": client_code,
 		}
+
+	def _post(self, path, payload=None, params=None):
+		"""Authenticated POST returning (http_status, body). A rejected token is renewed once."""
+		for attempt in (1, 2):
+			response = requests.post(
+				self._url(path), headers=self.get_auth_headers(), json=payload if payload is not None else {},
+				params=params, timeout=TIMEOUT,
+			)
+			if response.status_code != 401 or attempt == 2:
+				return response.status_code, _json(response)
+			frappe.cache().delete_value(self._cache_key())
+
+	def _call(self, endpoint, payload=None, params=None):
+		return self._post(self._einvoice_path(endpoint), payload, params)
 
 	def verify_auth(self):
 		settings = self.settings
 		try:
 			frappe.cache().delete_value(self._cache_key())
 			self._fetch_token()
-			expiry = self.get_token_expiry()
-			ok, response_text = True, json.dumps({"message": "Token issued by Microvista", "token_expires_at": str(expiry)})
+			ok, response_text = True, json.dumps({"message": "Token issued by Microvista", "token_expires_at": str(self.get_token_expiry())})
 		except Exception as e:
 			frappe.log_error(frappe.get_traceback(), "Microvista Verify Error")
 			ok, response_text = False, str(e)
@@ -111,17 +133,27 @@ class MicrovistaAdapter(BaseAdapter):
 		settings.db_set("last_test_response", response_text)
 		return {"status": "success" if ok else "error", "response": response_text}
 
-	# ---------------------------------------------------------------- invoices
+	# ---------------------------------------------------------------- sending
 	def submit_invoice(self, doctype, doc, json_data=None):
-		if doctype != "Sales Invoice":
-			# ponytail: self-billing (Purchase Invoice, cases 15-16) comes in phase 4.
-			self._not_supported("Purchase Invoice submission")
+		if doctype == "Purchase Invoice":
+			if not doc.get("custom_submit_to_authority"):
+				return 200, {"success": False, "message": _("Not sent: Submit to Authority is not ticked on this Purchase Invoice.")}
+			frappe.throw(
+				_("Microvista does not support self-billing (types 389 / 261): its API stores them as standard invoices. Ask the supplier to issue the e-invoice."),
+				title=_("Self-billing not supported"),
+			)
+		if frappe.db.get_value("Customer", doc.customer, "custom_is_b2c_customer"):
+			return 200, {"success": False, "message": _("Not sent: B2C (individual) customers are out of scope for UAE e-invoicing.")}
+
 		payload = invoice_json.sales_payload(doc, self._tin())
 		self.save_outgoing_payload(doc, payload)
-		response = requests.post(
-			self._einvoice_url("generate-invoice"), headers=self.get_auth_headers(), json=payload, timeout=120
-		)
-		return response.status_code, _json(response)
+		status_code, body = self._call("generate-invoice", payload)
+
+		if body.get("statusCode") == 3 and any(DUPLICATE_MESSAGE in p.lower() for p in problems(body)):
+			existing = self.find_invoice_id(doc.name, doc.posting_date)
+			if existing:
+				body = {"success": True, "statusCode": 1, "message": _("Already held by Microvista"), "data": existing}
+		return status_code, body
 
 	def parse_submit_response(self, status_code, response_data):
 		"""Microvista answers 200 even for validation errors ("success": true,
@@ -137,34 +169,335 @@ class MicrovistaAdapter(BaseAdapter):
 			"success": success,
 		}
 
-	def get_document_status(self, doctype, doc):
+	# ---------------------------------------------------------------- status, errors, detail, delete
+	def _invoice_id(self, doc):
 		invoice_id = doc.get("custom_document_id")
 		if not invoice_id:
 			frappe.throw(_("{0} has no Microvista Invoice ID yet. Send it first.").format(doc.name))
-		response = requests.post(
-			self._einvoice_url("get-invoice-status"),
-			headers=self.get_auth_headers(),
-			params={"invoiceId": invoice_id},
-			timeout=TIMEOUT,
-		)
-		return {"http_status": response.status_code, "response": _json(response)}
+		return invoice_id
+
+	def get_document_status(self, doctype, doc):
+		http_status, body = self._call("get-invoice-status", params={"invoiceId": self._invoice_id(doc)})
+		status = status_from_body(body)
+		data = body.get("data") if isinstance(body.get("data"), dict) else None
+		if status == "rejected" and data is not None and not data.get("invoiceErrors"):
+			data["invoiceErrors"] = self.get_invoice_errors(doc)
+		return {"http_status": http_status, "response": body, "reporting_status": status}
 
 	def get_status_from_document_status(self, body):
 		return status_from_body(body)
 
+	def get_invoice_errors(self, doc):
+		_status, body = self._call("get-invoice-errors", params={"invoiceId": self._invoice_id(doc)})
+		return body.get("data") if isinstance(body.get("data"), list) else []
+
+	def get_invoice(self, doc):
+		_status, body = self._call("get-invoice-details-by-id", params={"invoiceId": self._invoice_id(doc)})
+		return body
+
+	def delete_invoice(self, doc):
+		_status, body = self._call("delete-invoice", params={"invoiceId": self._invoice_id(doc)})
+		return body
+
+	def list_invoices(self, from_date, to_date, incoming=False):
+		"""Every row of get-(purchase-)invoice-details between two dates, all pages."""
+		endpoint = "get-purchase-invoice-details" if incoming else "get-invoice-details"
+		rows, start = [], 0
+		while True:
+			_status, body = self._call(endpoint, {
+				"fromDate": f"{getdate(from_date)}T00:00:00.000Z",
+				"toDate": f"{getdate(to_date)}T23:59:59.000Z",
+				"pageSize": PAGE_SIZE,
+				"pageStart": start,
+				"tin": self._tin(),
+			})
+			data = body.get("data") if isinstance(body.get("data"), dict) else None
+			if data is None:
+				# A failed listing must not look like an empty one.
+				frappe.throw(_("Microvista could not list invoices: {0}").format("; ".join(problems(body))))
+			page = data.get("paginationData") or []
+			rows.extend(page)
+			if len(page) < PAGE_SIZE:
+				return rows
+			start += PAGE_SIZE
+
+	def find_invoice_id(self, invoice_number, issue_date):
+		"""Microvista's ID for an invoice number it already holds (no idempotency key in its API)."""
+		return pick_invoice_id(self.list_invoices(issue_date, issue_date), invoice_number)
+
+	# ---------------------------------------------------------------- webhook
+	def get_webhook_listener_url(self):
+		return frappe.utils.get_url("/api/method/einvoice_erpgulf.countries.ae.providers.microvista.api.webhook")
+
+	def register_webhook(self):
+		settings = self.settings
+		secret = settings.get_password("webhook_secret", raise_exception=False) or frappe.generate_hash(length=40)
+		url = self.get_webhook_listener_url()
+		_status, body = self._post("/api/auth/set-webhookurl", {
+			"webhookURL": url, "headerKey": WEBHOOK_HEADER, "headerValue": secret,
+		})
+		if body.get("statusCode") == 1:
+			self._save_settings(webhook_url=url, webhook_secret=secret)
+		return body
+
+	def get_subscription(self):
+		return {
+			"message": _("Microvista has no endpoint to read the subscription. This is what was registered."),
+			"webhook_url": self.settings.webhook_url,
+			"header_key": WEBHOOK_HEADER,
+		}
+
+	def get_webhook_deliveries(self):
+		return frappe.get_all(
+			"E-Invoice Webhook Log",
+			filters={"participant_id": self._tin()},
+			fields=["creation", "event_type", "document_id", "invoice_number", "status"],
+			order_by="creation desc",
+			limit=20,
+		)
+
+	# ---------------------------------------------------------------- onboarding (production)
+	def register_tin(self, details):
+		"""One-time: register an EmaraTax-onboarded TIN with Microvista. Nothing here is stored."""
+		_api_secret, _secret_key, client_code = self._credentials_optional()
+		payload = {
+			"tin": self._tin(),
+			"firstName": details.get("first_name"),
+			"lastName": details.get("last_name"),
+			"mobileNumber": details.get("mobile_number"),
+			"emailAddress": details.get("email"),
+			"password": details.get("password"),
+			"confirmPassword": details.get("password"),
+			"sourceType": 1,
+			"clientType": "ERP",
+			"referredBy": details.get("referred_by") or "",
+			"clientCode": client_code,
+			"companyCode": details.get("company_code"),
+		}
+		response = requests.post(self._url("/api/auth/register"), json=payload, timeout=TIMEOUT)
+		return _json(response)
+
+	def generate_api_keys(self, email):
+		"""New apiSecret / secretKey for the TIN, saved straight into this row:
+		Microvista invalidates the previous pair immediately."""
+		response = requests.post(
+			self._url("/api/auth/generate-api-key"), json={"email": email, "tin": self._tin()}, timeout=TIMEOUT
+		)
+		body = _json(response)
+		data = body.get("data") if isinstance(body.get("data"), dict) else {}
+		if data.get("apiSecret") and data.get("secretKey"):
+			self._save_settings(auth_type="api_key", api_key=data["apiSecret"], api_secret=data["secretKey"])
+			frappe.cache().delete_value(self._cache_key())
+			data["apiSecret"] = data["secretKey"] = "(saved on E-Invoice Provider Settings)"
+		return body
+
+	def _save_settings(self, **values):
+		"""Save on a fresh copy: the row may have changed since this adapter loaded it."""
+		settings = frappe.get_doc(self.settings.doctype, self.settings.name)
+		settings.update(values)
+		settings.save(ignore_permissions=True)
+		self.settings = settings
+
+	def _credentials_optional(self):
+		settings = self.settings
+		return (
+			settings.get_password("api_key", raise_exception=False),
+			settings.get_password("api_secret", raise_exception=False),
+			(settings.client_id or "").strip(),
+		)
+
+	# ---------------------------------------------------------------- incoming (received) invoices
+	def fetch_incoming_invoices(self, days=INBOUND_DAYS):
+		"""Store each received invoice not seen before as an E-Invoice Incoming
+		Invoice (JSON attached), for the Purchase Invoice "Get Incoming Invoices" button."""
+		created = 0
+		for row in self.list_invoices(add_days(today(), -days), today(), incoming=True):
+			invoice_id = row.get("invoiceMasterId")
+			if not invoice_id or frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": invoice_id}):
+				continue
+			_status, body = self._call("get-purchase-invoice-details-by-id", params={"invoiceId": invoice_id})
+			data = body.get("data")
+			if not isinstance(data, dict):
+				continue  # tried again on the next run
+			number = (data.get("Invoice") or {}).get("InvoiceNumber") or invoice_id
+			file_doc = frappe.get_doc({
+				"doctype": "File",
+				"file_name": f"{number}_microvista_incoming.json",
+				"is_private": 1,
+				"content": json.dumps(data, indent=2),
+			}).insert(ignore_permissions=True)
+			frappe.get_doc({
+				"doctype": "E-Invoice Incoming Invoice",
+				# The doctype is named by title, so it must be unique.
+				"title": f"{(data.get('Seller') or {}).get('Name') or 'Supplier'} {number} ({invoice_id[:8]})",
+				"document_id": invoice_id,
+				"incoming_invoice_file": file_doc.file_url,
+				"status": "Not Submitted",
+				"submit_response": json.dumps(row),
+			}).insert(ignore_permissions=True)
+			created += 1
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+		return created
+
+	def parse_incoming_invoice(self, invoice_json):
+		return parse_incoming(invoice_json, payment_code_for_label)
+
+	# ---------------------------------------------------------------- reconciliation
+	def reconcile(self, day):
+		"""Compare Microvista's invoices of one day with ERPNext: fill in IDs that
+		never reached us and queue a status refresh. Returns what was found."""
+		found = {"checked": 0, "linked": [], "missing_in_erpnext": []}
+		rows = self.list_invoices(day, day)
+		for number in dict.fromkeys(r.get("invoiceNumber") for r in rows if r.get("invoiceNumber")):
+			found["checked"] += 1
+			invoice_id = pick_invoice_id(rows, number)
+			current = frappe.db.get_value("Sales Invoice", number, ["custom_document_id", "company"], as_dict=True)
+			if not current or current.company != self.settings.company:
+				found["missing_in_erpnext"].append(number)
+				continue
+			# Only fill a missing ID: an ID already on the invoice is from a newer (re)send.
+			if not current.custom_document_id:
+				frappe.db.set_value("Sales Invoice", number, {"custom_document_id": invoice_id, "custom_einvoice_status": "Success"})
+				found["linked"].append(number)
+				frappe.enqueue(
+					"einvoice_erpgulf.core.status_sync.refresh_invoice_status",
+					doctype="Sales Invoice", invoice_name=number, enqueue_after_commit=True,
+				)
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+		return found
+
+
+# ---------------------------------------------------------------- pure helpers
+def problems(body):
+	"""Messages of a Microvista answer, whichever shape they come in."""
+	if not isinstance(body, dict):
+		return [str(body)]
+	out = [body.get("message")] if body.get("message") else []
+	data = body.get("data")
+	if isinstance(data, str) and body.get("statusCode") != 1:
+		out.append(data)
+	elif isinstance(data, list):
+		for d in data:
+			out.append((d.get("message") or d.get("errorText") or str(d)) if isinstance(d, dict) else str(d))
+	for field, messages in (body.get("errors") or {}).items():
+		out += [f"{field}: {m}" for m in messages]
+	return out
+
+
+def pick_invoice_id(rows, invoice_number):
+	"""A failed number can be resent, so one number may have several rows:
+	prefer the one that did not fail, else the last."""
+	matches = [r for r in rows if r.get("invoiceNumber") == invoice_number]
+	live = [r for r in matches if cint(r.get("invoiceStatus")) not in FAILED_CODES]
+	chosen = (live or matches or [{}])[-1]
+	return chosen.get("invoiceMasterId")
+
+
+def map_status(code, text=None, fta_text=None):
+	"""Microvista status -> reported / rejected / withdrawn / pending.
+	200 counts as reported once the FTA corner has it too."""
+	code = cint(code) if code not in (None, "") else None
+	text = (text or "").strip().lower()
+	fta = (fta_text or "").strip().lower()
+	if code in FAILED_CODES or text.startswith("failed"):
+		return "rejected"
+	if code == WITHDRAWN_CODE or text.startswith("withdrawal successful"):
+		return "withdrawn"
+	if code == DELIVERED_CODE or text.startswith("delivered"):
+		return "reported" if not fta or fta.startswith("delivered") else "pending"
+	return "pending" if (code is not None or text) else None
+
 
 def status_from_body(body):
-	"""data.invoicestatus text -> reported / rejected / withdrawn / pending."""
-	data = body.get("data") if isinstance(body, dict) else None
-	text = (data.get("invoicestatus") or "").strip().lower() if isinstance(data, dict) else ""
-	for prefix, status in STATUS_PREFIXES:
-		if text.startswith(prefix):
-			return status
+	data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else None
+	if data is None:
+		return None
+	return map_status(
+		data.get("invoicestatuscode", data.get("invoiceStatus")),
+		data.get("invoicestatus") or data.get("invoiceStatusText"),
+		data.get("ftastatus"),
+	)
+
+
+def is_c2_failure(body):
+	data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+	code = data.get("invoicestatuscode")
+	text = (data.get("invoicestatus") or "").lower()
+	return (code is not None and cint(code) == C2_ERROR_CODE) or "error from c2" in text
+
+
+def payment_code_for_label(label):
+	"""'Instrument not defined' -> '1', using the Payment Means Codes options."""
+	field = frappe.get_meta("Mode of Payment").get_field("custom_payment_means_codes")
+	for option in ((field and field.options) or "").split("\n"):
+		code, _sep, text = option.partition(" - ")
+		if text.strip().lower() == (label or "").strip().lower():
+			return code.strip()
+	return None
+
+
+def parse_incoming(data, payment_lookup=None):
+	"""get-purchase-invoice-details-by-id "data" -> the common shape the shared
+	incoming import expects. Microvista returns labels ("Standard rate") here."""
+	invoice = data.get("Invoice") or {}
+	seller = data.get("Seller") or {}
+	payment = data.get("Payment") or {}
+
+	payment_means = str(payment.get("PaymentMeansTypeCode") or "").strip()
+	if payment_means and not payment_means.isdigit():
+		payment_means = payment_lookup(payment_means) if payment_lookup else None
+
+	lines = []
+	for line in data.get("Items") or []:
+		lines.append({
+			"name": line.get("ItemName"),
+			"description": line.get("ItemDescription") or line.get("ItemName"),
+			"qty": abs(float(line.get("InvoicedQuantity") or 1)),
+			# ponytail: Microvista gives UOM labels ("group"); mapped to Nos until a label table is needed.
+			"uom": "Nos",
+			"rate": float(line.get("ItemNetPrice") or 0),
+			"amount": abs(float(line.get("InvoiceLineNetAmount") or 0)),
+			"vat_rate": float(line.get("InvoicedItemTaxRate") or 0),
+		})
+
+	def day(value):
+		return str(value)[:10] if value else None
+
+	return {
+		"supplier_name": seller.get("Name") or seller.get("SupplierTradingName"),
+		"vat_number": seller.get("VATIdentifier"),
+		"posting_date": day(invoice.get("InvoiceIssueDate")),
+		"due_date": day(payment.get("PaymentDueDate")),
+		"currency": invoice.get("InvoiceCurrencyCode") or "AED",
+		"document_id": invoice.get("InvoiceNumber"),
+		"conversion_rate": invoice.get("CurrencyExchangeRate"),
+		"payment_means_code": payment_means or None,
+		"lines": lines,
+	}
+
+
+def find_invoice_reference(body):
+	"""The first invoice ID-like value anywhere in a webhook body (its format is not documented)."""
+	keys = ("invoiceid", "invoicemasterid", "invoice_id", "uuid")
+	if isinstance(body, dict):
+		for key, value in body.items():
+			if key.lower() in keys and isinstance(value, str) and value:
+				return value
+		for value in body.values():
+			found = find_invoice_reference(value)
+			if found:
+				return found
+	elif isinstance(body, list):
+		for value in body:
+			found = find_invoice_reference(value)
+			if found:
+				return found
 	return None
 
 
 def _json(response):
 	try:
-		return response.json()
+		body = response.json()
 	except ValueError:
-		return {"http_status": response.status_code, "body": response.text or "(empty response body)"}
+		return {"http_status": response.status_code, "message": response.text or "(empty response body)"}
+	return body if isinstance(body, dict) else {"data": body}

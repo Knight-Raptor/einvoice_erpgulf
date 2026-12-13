@@ -25,7 +25,20 @@ from einvoice_erpgulf.countries.ae.profile import (
 
 TAX_INVOICE = "380"
 CREDIT_NOTE = "381"
+COMMERCIAL_INVOICE = "480"  # supply not subject to VAT (category O)
+COMMERCIAL_CREDIT_NOTE = "81"
 DEFAULT_PAYMENT_MEANS = "1"  # "Instrument not defined"
+
+# Predefined PINT-AE buyer endpoints (scheme 0235)
+DEEMED_SUPPLY_BUYER = "9900000097"
+BUYER_NOT_ON_NETWORK = "9900000098"
+EXPORT_BUYER = "9900000099"
+
+# Positions in the 8-character transaction type flags (BTAE-02)
+FLAG_FREE_ZONE, FLAG_DEEMED, FLAG_MARGIN, FLAG_SUMMARY, FLAG_CONTINUOUS, FLAG_AGENT, FLAG_ECOMMERCE, FLAG_EXPORT = range(8)
+
+# Categories whose lines keep their VAT rate but carry no VAT amount (PINT-AE).
+NO_VAT_AMOUNT = ("AE", "N")
 
 # VAT category -> suffix of Microvista's taxable*/taxAmount* totals
 CATEGORY_TOTALS = {
@@ -34,6 +47,7 @@ CATEGORY_TOTALS = {
 	"E": "Exempt",
 	"O": "NotSubject",
 	"AE": "ReverseCharge",
+	"N": "AdditionalVat",  # margin scheme; cleared in Microvista's sandbox under these keys
 }
 
 BLANK_INVOICE = {
@@ -75,8 +89,8 @@ BLANK_DETAIL = {
 	"roundingAmount": None, "amountDueForPayment": 0,
 	"invoiceTotalTaxAmountInTaxAccountingCurrency": 0,
 	"taxCategoryTaxableAmount": 0, "taxCategoryTaxAmount": 0,
-	**{f"taxable{s}": 0 for s in (*CATEGORY_TOTALS.values(), "AdditionalVat")},
-	**{f"taxAmount{s}": 0 for s in (*CATEGORY_TOTALS.values(), "AdditionalVat")},
+	**{f"taxable{s}": 0 for s in CATEGORY_TOTALS.values()},
+	**{f"taxAmount{s}": 0 for s in CATEGORY_TOTALS.values()},
 	"invoiceDetailDocuments": [],
 }
 
@@ -200,22 +214,35 @@ def seller_block(company, address, tin):
 	}
 
 
-def buyer_block(customer, address):
+def buyer_endpoint(tin, country, flags):
+	"""The buyer's Peppol endpoint: its TIN, or a predefined PINT-AE endpoint
+	for a deemed supply, an export / foreign buyer, or a buyer with no TIN."""
+	if flags[FLAG_DEEMED] == "1":
+		return DEEMED_SUPPLY_BUYER
+	if flags[FLAG_EXPORT] == "1" or country != "AE":
+		return EXPORT_BUYER
+	return tin or BUYER_NOT_ON_NETWORK
+
+
+def buyer_block(customer, address, flags="00000000"):
 	reg_type, reg_no, authority, passport_country = _legal_registration(customer)
 	a = _address(address)
 	tin = tin_from_trn(customer.get("custom_peppol_id") or customer.get("tax_id"))
+	endpoint = buyer_endpoint(tin, a["country"], flags)
+	if flags[FLAG_FREE_ZONE] == "1" and not customer.get("custom_fz_beneficiary_id"):
+		frappe.throw(_("Set FZ Beneficiary ID on Customer {0} for a Free Trade Zone invoice.").format(customer.name))
 	return {
 		**BLANK_BUYER,
 		"buyerName": customer.customer_name,
 		"tradingName": customer.customer_name,
-		"identifier": tin,
+		"identifier": endpoint,
 		"vatIdentifier": customer.get("tax_id") or "",
 		"legalRegistrationIdentifierType": reg_type,
 		"legalRegistrationIdentifier": reg_no,
 		"authorityName": authority,
 		"passportIssuingCountryCode": passport_country,
 		"tin": tin,
-		"electronicAddress": tin,
+		"electronicAddress": endpoint,
 		"addressLine1": a["line1"],
 		"addressLine2": a["line2"],
 		"city": a["city"],
@@ -234,7 +261,7 @@ def item_block(idx, item, tax, conversion_rate):
 	item_type = (item.get("custom_item_type_codes") or "")[:1]
 	hs_code = item.get("custom_hs_code_") or ""
 	net_amount = money(item.net_amount)
-	vat = r2(net_amount * flt(tax["rate"]) / 100)
+	vat = 0 if tax["category"] in NO_VAT_AMOUNT else r2(net_amount * flt(tax["rate"]) / 100)
 	gross_price = money(item.get("price_list_rate") or item.rate)
 	net_price = money(item.net_rate)
 	return {
@@ -270,10 +297,7 @@ def detail_block(items, conversion_rate, rounding_adjustment=0):
 	net_total = 0
 	tax_total = 0
 	for line in items:
-		suffix = CATEGORY_TOTALS.get(line["invoicedItemTaxCategoryCode"])
-		if not suffix:
-			# ponytail: margin scheme (N) has no Microvista bucket yet; case 11 needs Microvista's answer.
-			frappe.throw(_("VAT category {0} is not supported for Microvista yet.").format(line["invoicedItemTaxCategoryCode"]))
+		suffix = CATEGORY_TOTALS[line["invoicedItemTaxCategoryCode"]]
 		detail[f"taxable{suffix}"] = r2(detail[f"taxable{suffix}"] + line["invoiceLineNetAmount"])
 		net_total = r2(net_total + line["invoiceLineNetAmount"])
 
@@ -281,7 +305,8 @@ def detail_block(items, conversion_rate, rounding_adjustment=0):
 	rates = {line["invoicedItemTaxCategoryCode"]: line["invoicedItemTaxRate"] for line in items}
 	for category, suffix in CATEGORY_TOTALS.items():
 		if category in rates:
-			tax = r2(detail[f"taxable{suffix}"] * flt(rates[category]) / 100)
+			rate = 0 if category in NO_VAT_AMOUNT else flt(rates[category])
+			tax = r2(detail[f"taxable{suffix}"] * rate / 100)
 			detail[f"taxAmount{suffix}"] = tax
 			tax_total = r2(tax_total + tax)
 
@@ -299,17 +324,30 @@ def detail_block(items, conversion_rate, rounding_adjustment=0):
 	return detail
 
 
+def invoice_type(doc, categories):
+	"""380 tax invoice / 381 credit note; 480 / 81 when nothing is subject to VAT (same rule as Flick)."""
+	commercial = categories == {"O"}
+	if doc.get("is_return"):
+		return COMMERCIAL_CREDIT_NOTE if commercial else CREDIT_NOTE
+	return COMMERCIAL_INVOICE if commercial else TAX_INVOICE
+
+
 def build_payload(doc, company, customer, company_address, customer_address, line_taxes, tin, payment_means=None, original_date=None):
 	"""Pure builder. line_taxes: one tax dict per doc.items row (see item_block)."""
 	conversion_rate = flt(doc.get("conversion_rate")) or 1
 	items = [item_block(i, row, line_taxes[i - 1], conversion_rate) for i, row in enumerate(doc.get("items"), 1)]
+	flags = transaction_type_flags(doc)
+	principal = doc.get("custom_principal_id") or ""
+	if flags[FLAG_AGENT] == "1" and not principal:
+		frappe.throw(_("Enter the Principal TRN on {0} for Disclosed Agent Billing.").format(doc.name))
 
 	invoice = {
 		**BLANK_INVOICE,
 		"invoiceNumber": doc.name,
 		"invoiceIssueDate": str(doc.posting_date),
-		"invoiceTypeCode": CREDIT_NOTE if doc.get("is_return") else TAX_INVOICE,
-		"invoiceTransactionTypeCode": transaction_type_flags(doc),
+		"invoiceTypeCode": invoice_type(doc, {t["category"] for t in line_taxes}),
+		"invoiceTransactionTypeCode": flags,
+		"principleID": principal,
 		"invoiceCurrencyCode": doc.currency,
 		"currencyExchangeRate": conversion_rate,
 		# Same as Flick (live with the FTA): frequency plus a posting -> due date period on every invoice.
@@ -333,7 +371,7 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 	return {
 		"invoice": invoice,
 		"seller": seller_block(company, company_address, tin),
-		"buyer": buyer_block(customer, customer_address),
+		"buyer": buyer_block(customer, customer_address, flags),
 		"invoiceDetail": detail_block(items, conversion_rate, doc.get("rounding_adjustment")),
 		"delivery": dict(BLANK_DELIVERY),
 		"payment": {
@@ -362,7 +400,7 @@ def _line_tax(doc, item, default_rate):
 	rate = default_rate
 	if item.get("item_tax_template") and source.taxes:
 		rate = source.taxes[0].tax_rate
-	if category in ("Z", "E", "O", "AE"):
+	if category in ("Z", "E", "O"):
 		rate = 0
 
 	tax = {"category": category, "rate": flt(rate)}

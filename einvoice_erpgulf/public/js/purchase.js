@@ -382,7 +382,7 @@ function process_invoices_sequentially(rows, index, results, dialog, frm) {
 
     frappe.call({
         method: 'einvoice_erpgulf.core.incoming.create_purchase_invoice_from_fta',
-        args: { docname: docname },
+        args: { docname: docname, company: frm.doc.company },
         freeze: true,
         freeze_message: __("Importing {0}...", [row.document_id]),
         callback: function (r) {

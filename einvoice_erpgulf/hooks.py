@@ -111,7 +111,7 @@ doctype_js = {
         "public/js/sales_invoice.js",
         "public/js/tooltip.js",
         "public/js/badge_sales.js",
-        
+        "public/js/microvista.js",
     ],
     "Purchase Invoice": [
         "public/js/einvoice_common.js",
@@ -119,7 +119,10 @@ doctype_js = {
         "public/js/tooltip_pos.js",
         "public/js/badges_purchase.js",
     ],
-    "E-Invoice Provider Settings": "public/js/e_invoice_provider_settings.js",
+    "E-Invoice Provider Settings": [
+        "public/js/e_invoice_provider_settings.js",
+        "public/js/microvista.js",
+    ],
     "Supplier": "public/js/marmin_party.js",
 }
 doctype_list_js = {
@@ -168,6 +171,12 @@ scheduler_events = {
         ],
         "*/5 * * * *": [
             "einvoice_erpgulf.core.status_sync.sync_pending_invoices",
+        ],
+        "*/30 * * * *": [
+            "einvoice_erpgulf.countries.ae.providers.microvista.api.sync_incoming_invoices",
+        ],
+        "30 2 * * *": [
+            "einvoice_erpgulf.countries.ae.providers.microvista.api.reconcile_daily",
         ],
         "17 * * * *": [
             "einvoice_erpgulf.countries.ae.providers.kgrn.adapter.pull_incoming_scheduled",

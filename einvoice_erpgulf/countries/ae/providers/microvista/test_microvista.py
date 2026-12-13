@@ -5,7 +5,15 @@ Run from the bench:  env/bin/python apps/einvoice_erpgulf/einvoice_erpgulf/count
 
 from frappe import _dict
 
-from einvoice_erpgulf.countries.ae.providers.microvista.adapter import status_from_body
+from einvoice_erpgulf.countries.ae.providers.microvista.adapter import (
+	find_invoice_reference,
+	is_c2_failure,
+	map_status,
+	parse_incoming,
+	pick_invoice_id,
+	problems,
+	status_from_body,
+)
 from einvoice_erpgulf.countries.ae.providers.microvista.invoice_json import (
 	BLANK_ITEM,
 	BLANK_SELLER,
@@ -79,14 +87,99 @@ def test_mixed_categories():
 
 
 def test_status_mapping():
-	def body(text):
-		return {"statusCode": 1, "data": {"invoicestatus": text}}
+	def body(text, code=None, fta=None):
+		return {"statusCode": 1, "data": {"invoicestatus": text, "invoicestatuscode": code, "ftastatus": fta}}
 
 	assert status_from_body(body("Delivered Successfully to C3 and C5")) == "reported"
 	assert status_from_body(body("Failed - Error from C2")) == "rejected"
 	assert status_from_body(body("Waiting for C3 MLS and C5")) == "pending"
 	assert status_from_body(body("Withdrawal Successful")) == "withdrawn"
 	assert status_from_body({"success": False, "data": None}) is None
+	# numeric codes win; 200 is only "reported" once the FTA has it too
+	assert map_status(200, "Delivered", "Delivered Successfully") == "reported"
+	assert map_status(200, "Delivered", "Waiting for C5 MLS") == "pending"
+	assert map_status(4, "x") == map_status(6, "") == "rejected"
+	assert map_status(-100, "Waiting") == map_status(8, "Withdrawal Requested") == "pending"
+	assert is_c2_failure(body("Failed - Error from C2", 3)) and not is_c2_failure(body("Failed - Error from C5", 5))
+
+
+def test_ae_and_n_keep_rate_with_zero_vat():
+	p = build(invoice([item(1, 100, 100), item(1, 200, 200)]), [STANDARD, {"category": "AE", "rate": 5, "rcm_code": "DL8.48.8.2"}])
+	d = p["invoiceDetail"]
+	rc = p["items"][1]
+	assert (rc["invoicedItemTaxRate"], rc["vatLineAmount"], rc["typeOfGoodsOrServicesSubjectToRCM"]) == (5, 0, "DL8.48.8.2")
+	assert (d["taxableReverseCharge"], d["taxAmountReverseCharge"], d["invoiceTotalTaxAmount"]) == (200, 0, 5)
+	m = build(invoice([item(1, 1000, 1000)], custom_invoice_transaction_type_code="XX1XXXX : Margin scheme transaction"),
+		[{"category": "N", "rate": 5}])
+	assert m["invoice"]["invoiceTransactionTypeCode"] == "00100000"
+	assert (m["invoiceDetail"]["taxableAdditionalVat"], m["invoiceDetail"]["taxAmountAdditionalVat"]) == (1000, 0)
+
+
+def test_commercial_invoice_types():
+	out_of_scope = [{"category": "O", "rate": 0}]
+	assert build(invoice([item(1, 10, 10)]), out_of_scope)["invoice"]["invoiceTypeCode"] == "480"
+	cn = invoice([item(-1, 10, -10)], is_return=1, custom_credit_note_reason_code="DL8.61.1.A-Cancellation")
+	assert build(cn, out_of_scope)["invoice"]["invoiceTypeCode"] == "81"
+
+
+def test_special_buyer_endpoints():
+	deemed = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="X1XXXXX : Deemed supply transaction"), [STANDARD])
+	assert deemed["buyer"]["electronicAddress"] == "9900000097"
+	export = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXXXX1 : Export transaction"), [{"category": "Z", "rate": 0}])
+	assert export["buyer"]["electronicAddress"] == "9900000099" and export["invoice"]["invoiceTransactionTypeCode"] == "00000001"
+	no_tin = build_payload(invoice([item(1, 10, 10)]), COMPANY, _dict(customer_name="Walk In LLC"), ADDRESS, ADDRESS, [STANDARD], "1000001666")
+	assert no_tin["buyer"]["electronicAddress"] == "9900000098"
+
+
+def test_required_fields_for_agent_and_free_zone():
+	for doc in (
+		invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXX1X : Disclosed agent billing"),
+		invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="1XXXXXX : Free trade zone transaction"),
+	):
+		try:
+			build(doc, [STANDARD])
+		except Exception:
+			continue
+		raise AssertionError("missing principal / FZ beneficiary must stop the build")
+	agent = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXX1X : Disclosed agent billing",
+		custom_principal_id="100000000000003"), [STANDARD])
+	assert agent["invoice"]["principleID"] == "100000000000003"
+
+
+def test_duplicate_recovery_picks_live_row():
+	rows = [
+		{"invoiceNumber": "INV-1", "invoiceMasterId": "failed-id", "invoiceStatus": 3},
+		{"invoiceNumber": "INV-1", "invoiceMasterId": "live-id", "invoiceStatus": 200},
+		{"invoiceNumber": "INV-2", "invoiceMasterId": "other", "invoiceStatus": 200},
+	]
+	assert pick_invoice_id(rows, "INV-1") == "live-id"
+	assert pick_invoice_id(rows[:1], "INV-1") == "failed-id"
+	assert pick_invoice_id(rows, "INV-9") is None
+	dup = {"success": True, "statusCode": 3, "message": "Validation failed", "data": "Invoice number already exists."}
+	assert any("already exists" in p.lower() for p in problems(dup))
+	missing = {"statusCode": 3, "message": "Validation failed", "data": [{"field": "X", "message": "X Field Is Missing."}]}
+	assert problems(missing) == ["Validation failed", "X Field Is Missing."]
+
+
+def test_parse_incoming_invoice():
+	# Shape of get-purchase-invoice-details-by-id (API doc section 16): labels, not codes.
+	data = {
+		"Invoice": {"InvoiceNumber": "SUP-77", "InvoiceIssueDate": "2026-07-15T00:00:00", "InvoiceCurrencyCode": "AED", "CurrencyExchangeRate": 1},
+		"Seller": {"Name": "Supplier LLC", "VATIdentifier": "100000166800003"},
+		"Payment": {"PaymentMeansTypeCode": "Instrument not defined", "PaymentDueDate": "2026-07-30T00:00:00"},
+		"Items": [{"ItemName": "i phone", "ItemDescription": "i phone", "InvoicedQuantity": 1, "ItemNetPrice": 100000,
+			"InvoiceLineNetAmount": 9090.91, "InvoicedItemTaxRate": 5, "InvoicedQuantityUnitOfMeasureCode": "group"}],
+	}
+	parsed = parse_incoming(data, lambda label: "1" if label == "Instrument not defined" else None)
+	assert (parsed["supplier_name"], parsed["vat_number"], parsed["document_id"]) == ("Supplier LLC", "100000166800003", "SUP-77")
+	assert (parsed["posting_date"], parsed["due_date"], parsed["payment_means_code"]) == ("2026-07-15", "2026-07-30", "1")
+	assert parsed["lines"][0]["amount"] == 9090.91 and parsed["lines"][0]["vat_rate"] == 5
+
+
+def test_webhook_reference_lookup():
+	assert find_invoice_reference({"event": "status", "payload": {"InvoiceId": "abc"}}) == "abc"
+	assert find_invoice_reference([{"x": 1}, {"invoiceMasterId": "def"}]) == "def"
+	assert find_invoice_reference({"nothing": "here"}) is None
 
 
 if __name__ == "__main__":

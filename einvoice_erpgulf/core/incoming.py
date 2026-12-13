@@ -73,7 +73,7 @@ def get_fta_incoming_invoices():
 
 
 @frappe.whitelist()
-def create_purchase_invoice_from_fta(docname: str):
+def create_purchase_invoice_from_fta(docname: str, company: str | None = None):
     """
     Read the JSON file from E-Invoice Incoming Invoice doc
     and create a Purchase Invoice from it as Draft
@@ -104,8 +104,10 @@ def create_purchase_invoice_from_fta(docname: str):
             frappe.throw(_(f"Invalid JSON file: {str(e)}"))
 
         # 3. Let the provider's adapter read its own JSON format
+        # The Purchase Invoice form passes its own company; the user's default is only a fallback.
         company = (
-            frappe.defaults.get_user_default("Company")
+            company
+            or frappe.defaults.get_user_default("Company")
             or frappe.db.get_single_value("Global Defaults", "default_company")
         )
         if not company:
