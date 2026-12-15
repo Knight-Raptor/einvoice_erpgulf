@@ -209,6 +209,14 @@ def test_trn_tin_format_and_invoice_period():
 	assert (summary["invoice"]["invoicingPeriodStartDate"], summary["invoice"]["invoicingPeriodEndDate"]) == ("2026-11-01", "2026-11-30")
 
 
+def test_vat_must_match_erpnext():
+	# "S - Standard rated" left on an invoice that charged no VAT (e.g. an export) must not go out with 5%.
+	must_fail(invoice([item(1, 100, 100)], total_taxes_and_charges=0), [STANDARD])
+	assert build(invoice([item(1, 100, 100)], total_taxes_and_charges=5), [STANDARD])
+	assert build(invoice([item(1, 100, 100)], total_taxes_and_charges=0), [{"category": "Z", "rate": 0}])
+	must_fail(invoice([item(1, 100, 100)], total_taxes_and_charges=0), [{"category": "S", "rate": 0}])  # no tax row at all
+
+
 def test_duplicate_recovery_picks_live_row():
 	rows = [
 		{"invoiceNumber": "INV-1", "invoiceMasterId": "failed-id", "invoiceStatus": 3},

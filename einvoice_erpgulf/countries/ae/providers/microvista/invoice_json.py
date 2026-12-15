@@ -324,6 +324,8 @@ def item_block(idx, item, tax, conversion_rate, problems):
 		problems.append(_("{0}: HS code is required for goods.").format(who))
 	if item_type in ("S", "B") and not sac_code:
 		problems.append(_("{0}: SAC code is required for services.").format(who))
+	if tax["category"] == "S" and not flt(tax["rate"]):
+		problems.append(_("{0}: Standard rated with 0% VAT. The invoice charges no VAT, so set its VAT Category (e.g. Zero rated for an export).").format(who))
 	if tax["category"] == "E" and not (tax.get("exemption_code") and tax.get("exemption_text")):
 		problems.append(_("{0}: VAT exemption reason is required for an exempt line.").format(who))
 	if tax["category"] == "AE" and not (tax.get("rcm_code") and tax.get("standard_id")):
@@ -475,11 +477,19 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 				"precedingInvoiceIssueDate": str(original_date) if original_date else None,
 			}]
 
+	detail = detail_block(items, conversion_rate, doc.get("rounding_adjustment"))
+	# Safety net: the VAT we send must be the VAT ERPNext charged. A mismatch means a wrong
+	# VAT Category (e.g. the default "S - Standard rated" left on a zero-rated export).
+	erpnext_vat = doc.get("total_taxes_and_charges")
+	if erpnext_vat is not None and abs(abs(flt(erpnext_vat)) - detail["invoiceTotalTaxAmount"]) > 0.05:
+		problems.append(_("VAT on the invoice is {0} but the VAT Category gives {1}: set the right VAT Category (Zero rated, Exempt, Out of scope...).").format(
+			abs(flt(erpnext_vat)), detail["invoiceTotalTaxAmount"]))
+
 	payload = {
 		"invoice": invoice,
 		"seller": seller_block(company, company_address, tin, problems),
 		"buyer": buyer_block(customer, customer_address, flags, type_code, problems),
-		"invoiceDetail": detail_block(items, conversion_rate, doc.get("rounding_adjustment")),
+		"invoiceDetail": detail,
 		"delivery": delivery_block(shipping_address or customer_address, flags, problems),
 		"payment": payment_block(doc, flags, payment_means, bank, problems),
 		"items": items,
