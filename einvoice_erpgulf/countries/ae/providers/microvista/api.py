@@ -18,6 +18,7 @@ from einvoice_erpgulf.countries.ae.providers.microvista.adapter import (
 	find_invoice_reference,
 	is_c2_failure,
 	problems,
+	save_incoming,
 )
 
 PROVIDER = "Microvista Technologies LLC"
@@ -140,9 +141,9 @@ def _settings_for_secret(secret):
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
 @rate_limit(limit=300, seconds=60)
 def webhook():
-	"""Microvista callback. Authenticated by the header secret registered with
-	set-webhookurl. The body is only a pointer: the status is fetched from
-	Microvista, never taken from the request (its format is not documented)."""
+	"""Microvista callback, authenticated by the header secret registered with
+	set-webhookurl. A received invoice is stored from the body; for a status
+	update the body is only a pointer and the status is fetched from Microvista."""
 	settings = _settings_for_secret(frappe.get_request_header(WEBHOOK_HEADER))
 	if not settings:
 		frappe.local.response.http_status_code = 401
@@ -153,7 +154,19 @@ def webhook():
 		body = json.loads(raw)
 	except ValueError:
 		body = {}
-	invoice_id = find_invoice_reference(body)
+	action = body.get("action") if isinstance(body, dict) else None
+
+	# Documented shapes (Microvista Oct 2026): "invoice-status-received" with
+	# invoicestatusdata.invoiceid, "purchase-invoice-received" with the whole
+	# received invoice in purchaseinvoicedata. Anything else: search for an ID.
+	if action == "purchase-invoice-received" and isinstance(body.get("purchaseinvoicedata"), dict):
+		incoming = save_incoming(body["purchaseinvoicedata"])
+		invoice_id = (body["purchaseinvoicedata"].get("Invoice") or {}).get("InvoiceMasterId")
+		_log_webhook(settings, raw, invoice_id, action, incoming)
+		return {"acknowledged": True}
+
+	status_data = body.get("invoicestatusdata") if isinstance(body, dict) else None
+	invoice_id = (status_data or {}).get("invoiceid") if isinstance(status_data, dict) else find_invoice_reference(body)
 
 	invoice = None
 	if invoice_id:
@@ -162,29 +175,32 @@ def webhook():
 			if name:
 				invoice = (doctype, name)
 				break
-
-	frappe.get_doc({
-		"doctype": "E-Invoice Webhook Log",
-		"webhook_response": raw,
-		"document_id": invoice_id,
-		"participant_id": settings.participant_id,
-		"event_type": "status" if invoice else "incoming",
-		"invoice_number": invoice[1] if invoice else None,
-	}).insert(ignore_permissions=True)
+	_log_webhook(settings, raw, invoice_id, action or ("status" if invoice else "unknown"), invoice[1] if invoice else None)
 
 	if invoice:
+		# The body is only a pointer: the status is fetched from Microvista, never taken from the request.
 		frappe.enqueue(
 			"einvoice_erpgulf.core.status_sync.refresh_invoice_status",
 			doctype=invoice[0], invoice_name=invoice[1], enqueue_after_commit=True,
 		)
-	else:
-		# Not one of our invoices: a received invoice (or an unknown event). Fetch what's new.
+	elif action != "invoice-status-received":
 		frappe.enqueue(
 			"einvoice_erpgulf.countries.ae.providers.microvista.api.fetch_incoming_for",
 			settings_name=settings.name, enqueue_after_commit=True, deduplicate=True,
 			job_id=f"microvista-incoming-{settings.name}",
 		)
 	return {"acknowledged": True}
+
+
+def _log_webhook(settings, raw, invoice_id, event, reference):
+	frappe.get_doc({
+		"doctype": "E-Invoice Webhook Log",
+		"webhook_response": raw,
+		"document_id": invoice_id,
+		"participant_id": settings.participant_id,
+		"event_type": event,
+		"invoice_number": reference,
+	}).insert(ignore_permissions=True)
 
 
 # ---------------------------------------------------------------- scheduled jobs

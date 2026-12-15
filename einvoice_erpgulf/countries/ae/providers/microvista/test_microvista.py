@@ -25,7 +25,9 @@ COMPANY = _dict(
 	custom_legal_registration_identifier_type="Commercial/Trade license", custom_trade_license_number="TL-1",
 	custom_legal_registration_authority="DET",
 )
-CUSTOMER = _dict(customer_name="Sample Services", tax_id="100000166700003")
+CUSTOMER = _dict(customer_name="Sample Services", tax_id="100000166700003",
+	custom_legal_registration_identifier_type="Commercial/Trade license", custom_trade_license_number="TL-2",
+	custom_legal_registration_authority="ADDED")
 ADDRESS = _dict(address_line1="Y Tower", city="Abu Dhabi", country="United Arab Emirates", emirate="Abu Dhabi")
 STANDARD = {"category": "S", "rate": 5}
 
@@ -54,6 +56,9 @@ def test_standard_invoice():
 	assert d["invoiceTotalAmountWithTax"] == d["amountDueForPayment"] == 199.5
 	assert p["seller"]["legalRegistrationIdentifierType"] == "TL"
 	assert p["buyer"]["tin"] == "1000001667" and p["buyer"]["uaeStateCodes"] == "AUH"
+	# UAE address: emirate code only, country subdivision left empty (Microvista attribute file)
+	assert p["buyer"]["countrySubdivision"] == "" and p["seller"]["countrySubDivision"] == ""
+	assert p["payment"]["paymentMeansTypeCode"] == "1" and p["payment"]["paymentDueDate"] == "2026-12-31"
 	assert p["items"][0]["invoicedQuantityUnitOfMeasureCode"] == "EA"
 	# Microvista rejects missing keys: every template key must be present.
 	assert set(p["seller"]) == set(BLANK_SELLER)
@@ -71,6 +76,8 @@ def test_credit_note_is_positive_with_reference():
 	]
 	assert p["items"][0]["invoicedQuantity"] == 1 and p["items"][0]["invoiceLineNetAmount"] == 100
 	assert p["invoiceDetail"]["invoiceTotalAmountWithTax"] == 105
+	# credit notes carry no payment means and no due date
+	assert p["payment"]["paymentMeansTypeCode"] == "" and p["payment"]["paymentDueDate"] is None
 
 
 def test_tax_rounded_per_category_not_per_line():
@@ -104,10 +111,11 @@ def test_status_mapping():
 
 
 def test_ae_and_n_keep_rate_with_zero_vat():
-	p = build(invoice([item(1, 100, 100), item(1, 200, 200)]), [STANDARD, {"category": "AE", "rate": 5, "rcm_code": "DL8.48.8.2"}])
+	p = build(invoice([item(1, 100, 100), item(1, 200, 200)]), [STANDARD, {"category": "AE", "rate": 5, "rcm_code": "DL8.48.8.2", "standard_id": "6291041500213"}])
 	d = p["invoiceDetail"]
 	rc = p["items"][1]
 	assert (rc["invoicedItemTaxRate"], rc["vatLineAmount"], rc["typeOfGoodsOrServicesSubjectToRCM"]) == (5, 0, "DL8.48.8.2")
+	assert rc["itemStandardIdentifier"] == "6291041500213"
 	assert (d["taxableReverseCharge"], d["taxAmountReverseCharge"], d["invoiceTotalTaxAmount"]) == (200, 0, 5)
 	m = build(invoice([item(1, 1000, 1000)], custom_invoice_transaction_type_code="XX1XXXX : Margin scheme transaction"),
 		[{"category": "N", "rate": 5}])
@@ -118,16 +126,24 @@ def test_ae_and_n_keep_rate_with_zero_vat():
 def test_commercial_invoice_types():
 	out_of_scope = [{"category": "O", "rate": 0}]
 	assert build(invoice([item(1, 10, 10)]), out_of_scope)["invoice"]["invoiceTypeCode"] == "480"
-	cn = invoice([item(-1, 10, -10)], is_return=1, custom_credit_note_reason_code="DL8.61.1.A-Cancellation")
+	exempt = {"category": "E", "rate": 0, "exemption_code": "DL8.46.2", "exemption_text": "Residential"}
+	assert build(invoice([item(1, 10, 10)] * 2), [exempt, {"category": "O", "rate": 0}])["invoice"]["invoiceTypeCode"] == "480"
+	assert build(invoice([item(1, 10, 10)] * 2), [exempt, STANDARD])["invoice"]["invoiceTypeCode"] == "380"
+	cn = invoice([item(-1, 10, -10)], is_return=1, return_against="ACC-SINV-0000", custom_credit_note_reason_code="DL8.61.1.A-Cancellation")
 	assert build(cn, out_of_scope)["invoice"]["invoiceTypeCode"] == "81"
 
 
 def test_special_buyer_endpoints():
 	deemed = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="X1XXXXX : Deemed supply transaction"), [STANDARD])
 	assert deemed["buyer"]["electronicAddress"] == "9900000097"
-	export = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXXXX1 : Export transaction"), [{"category": "Z", "rate": 0}])
+	abroad = _dict(address_line1="1 Rue X", city="Paris", country="France", state="Ile-de-France")
+	export = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXXXX1 : Export transaction"),
+		[{"category": "Z", "rate": 0}], shipping_address=abroad)
 	assert export["buyer"]["electronicAddress"] == "9900000099" and export["invoice"]["invoiceTransactionTypeCode"] == "00000001"
-	no_tin = build_payload(invoice([item(1, 10, 10)]), COMPANY, _dict(customer_name="Walk In LLC"), ADDRESS, ADDRESS, [STANDARD], "1000001666")
+	d = export["delivery"]
+	assert (d["deliverToCountryCode"], d["deliverToCountrySubdivision"], d["uaeStateCodes"], d["deliverToCity"]) == ("FR", "Ile-de-France", "", "Paris")
+	walk_in = _dict(customer_name="Walk In LLC", custom_legal_registration_identifier_type="Emirates ID", custom_trade_license_number="784-1")
+	no_tin = build_payload(invoice([item(1, 10, 10)]), COMPANY, walk_in, ADDRESS, ADDRESS, [STANDARD], "1000001666")
 	assert no_tin["buyer"]["electronicAddress"] == "9900000098"
 
 
@@ -144,6 +160,35 @@ def test_required_fields_for_agent_and_free_zone():
 	agent = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXX1X : Disclosed agent billing",
 		custom_principal_id="100000000000003"), [STANDARD])
 	assert agent["invoice"]["principleID"] == "100000000000003"
+
+
+def must_fail(doc, taxes, **kw):
+	try:
+		build(doc, taxes, **kw)
+	except Exception:
+		return True
+	raise AssertionError("expected Microvista rule to stop the build")
+
+
+def test_microvista_validation_rules():
+	plain = invoice([item(1, 10, 10)])
+	must_fail(plain, [{"category": "E", "rate": 0}])  # exempt without reason
+	must_fail(plain, [{"category": "AE", "rate": 5, "rcm_code": "DL8.48.8.2"}])  # reverse charge without GTIN
+	must_fail(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXXXX1 : Export transaction"), [STANDARD])  # no shipping address
+	must_fail(invoice([item(-1, 10, -10)], is_return=1, custom_credit_note_reason_code="DL8.61.1.B-Amendment"), [STANDARD])  # no original
+	assert build(invoice([item(-1, 10, -10)], is_return=1, custom_credit_note_reason_code="VD-Volume discount"), [STANDARD])
+	must_fail(invoice([_dict(item(1, 10, 10), custom_item_type_codes="S - Services", custom_hs_code_="")]), [STANDARD])  # service without SAC
+	must_fail(invoice([item(1, 10, 10)], payments=[]), [STANDARD], payment_means="30")  # credit transfer without IBAN
+	paid = build(invoice([item(1, 10, 10)]), [STANDARD], payment_means="30", bank={"iban": "AE070331234567890123456", "account_name": "Main", "bank": "ENBD"})
+	assert (paid["payment"]["paymentAccountIdentifier"], paid["payment"]["schemeIdentifier"]) == ("AE070331234567890123456", "IBAN")
+	no_authority = _dict(COMPANY, custom_legal_registration_authority="")
+	try:
+		build_payload(plain, no_authority, CUSTOMER, ADDRESS, ADDRESS, [STANDARD], "1000001666")
+		raise AssertionError("trade licence without authority must fail")
+	except AssertionError:
+		raise
+	except Exception:
+		pass
 
 
 def test_duplicate_recovery_picks_live_row():
@@ -174,6 +219,23 @@ def test_parse_incoming_invoice():
 	assert (parsed["supplier_name"], parsed["vat_number"], parsed["document_id"]) == ("Supplier LLC", "100000166800003", "SUP-77")
 	assert (parsed["posting_date"], parsed["due_date"], parsed["payment_means_code"]) == ("2026-07-15", "2026-07-30", "1")
 	assert parsed["lines"][0]["amount"] == 9090.91 and parsed["lines"][0]["vat_rate"] == 5
+
+
+def test_documented_webhook_samples():
+	"""Microvista's own webhook samples (OneDrive docs, Oct 2026), if present on this machine."""
+	import json, os
+	folder = os.path.expanduser("~/workspace/smb/nav_einvoicing/microvista_docs/OneDrive_2026-12-15/MicroVista Latest Docs Oct 2026")
+	if not os.path.isdir(folder):
+		return
+	incoming = json.load(open(f"{folder}/webhook for incoming inoice.txt"))
+	parsed = parse_incoming(incoming["purchaseinvoicedata"])
+	assert (parsed["supplier_name"], parsed["vat_number"], parsed["payment_means_code"]) == ("ABC Trading LLC", "100123456700003", "30")
+	assert parsed["lines"][0]["amount"] == 9820 and parsed["posting_date"] == "2026-09-25"
+	status = json.load(open(f"{folder}/webhook for status with error.txt"))
+	assert status["invoicestatusdata"]["invoiceid"] == "INV-MASTER-10002"
+	assert map_status(None, status["invoicestatusdata"]["invoicestatus"]) == "rejected"
+	ok = json.load(open(f"{folder}/webhook for status.txt"))
+	assert map_status(None, ok["invoicestatusdata"]["invoicestatus"], ok["invoicestatusdata"]["ftastatus"]) == "reported"
 
 
 def test_webhook_reference_lookup():

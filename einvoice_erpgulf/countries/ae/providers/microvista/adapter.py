@@ -97,9 +97,7 @@ class MicrovistaAdapter(BaseAdapter):
 		return {
 			**(extra or {}),
 			"Content-Type": "application/json",
-			"Authorization": f"Bearer {token}",
-			# Named in the API doc's header table; the sandbox works with Bearer alone.
-			"X-Connector-Auth-Token": token,
+			"Authorization": f"Bearer {token}",  # API doc v3.0 (Oct 2026 revision)
 			"x-apiSecret": api_secret,
 			"x-secretKey": secret_key,
 			"x-clientCode": client_code,
@@ -316,26 +314,8 @@ class MicrovistaAdapter(BaseAdapter):
 			if not invoice_id or frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": invoice_id}):
 				continue
 			_status, body = self._call("get-purchase-invoice-details-by-id", params={"invoiceId": invoice_id})
-			data = body.get("data")
-			if not isinstance(data, dict):
-				continue  # tried again on the next run
-			number = (data.get("Invoice") or {}).get("InvoiceNumber") or invoice_id
-			file_doc = frappe.get_doc({
-				"doctype": "File",
-				"file_name": f"{number}_microvista_incoming.json",
-				"is_private": 1,
-				"content": json.dumps(data, indent=2),
-			}).insert(ignore_permissions=True)
-			frappe.get_doc({
-				"doctype": "E-Invoice Incoming Invoice",
-				# The doctype is named by title, so it must be unique.
-				"title": f"{(data.get('Seller') or {}).get('Name') or 'Supplier'} {number} ({invoice_id[:8]})",
-				"document_id": invoice_id,
-				"incoming_invoice_file": file_doc.file_url,
-				"status": "Not Submitted",
-				"submit_response": json.dumps(row),
-			}).insert(ignore_permissions=True)
-			created += 1
+			if isinstance(body.get("data"), dict):  # else tried again on the next run
+				created += bool(save_incoming(body["data"], invoice_id))
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return created
 
@@ -365,6 +345,32 @@ class MicrovistaAdapter(BaseAdapter):
 				)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return found
+
+
+def save_incoming(data, invoice_id=None):
+	"""Keep one received invoice (by-id "data", or a webhook's purchaseinvoicedata)
+	as an E-Invoice Incoming Invoice with its JSON attached. Returns the record
+	name, or None when it is already there."""
+	invoice = data.get("Invoice") or {}
+	invoice_id = invoice_id or invoice.get("InvoiceMasterId")
+	if not invoice_id or frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": invoice_id}):
+		return None
+	number = invoice.get("InvoiceNumber") or invoice_id
+	file_doc = frappe.get_doc({
+		"doctype": "File",
+		"file_name": f"{number}_microvista_incoming.json",
+		"is_private": 1,
+		"content": json.dumps(data, indent=2),
+	}).insert(ignore_permissions=True)
+	return frappe.get_doc({
+		"doctype": "E-Invoice Incoming Invoice",
+		# The doctype is named by title, so it must be unique.
+		"title": f"{(data.get('Seller') or {}).get('Name') or 'Supplier'} {number} ({invoice_id[:8]})",
+		"document_id": invoice_id,
+		"incoming_invoice_file": file_doc.file_url,
+		"status": "Not Submitted",
+		"submit_response": json.dumps({"InvoiceStatus": invoice.get("InvoiceStatus"), "InvoiceStatusText": invoice.get("InvoiceStatusText")}),
+	}).insert(ignore_permissions=True).name
 
 
 # ---------------------------------------------------------------- pure helpers

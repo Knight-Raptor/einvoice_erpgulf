@@ -28,6 +28,7 @@ CREDIT_NOTE = "381"
 COMMERCIAL_INVOICE = "480"  # supply not subject to VAT (category O)
 COMMERCIAL_CREDIT_NOTE = "81"
 DEFAULT_PAYMENT_MEANS = "1"  # "Instrument not defined"
+CREDIT_TRANSFER = "30"
 
 # Predefined PINT-AE buyer endpoints (scheme 0235)
 DEEMED_SUPPLY_BUYER = "9900000097"
@@ -161,36 +162,50 @@ def money(value):
 	return abs(r2(value))
 
 
-def _legal_registration(party):
+def _legal_registration(party, problems, who):
 	"""(type code, number, authority, passport country) from the custom_*
-	legal registration fields on Company / Customer / Supplier."""
+	legal registration fields on Company / Customer. Microvista: a trade
+	licence needs its authority, a passport its issuing country."""
+	reg_no = party.get("custom_trade_license_number") or ""
+	if not reg_no:
+		# The type Select has no blank option, so it always shows its first value: only a number makes it real.
+		return "", "", "", ""
 	reg_type = LEGAL_REGISTRATION_TYPES.get(party.get("custom_legal_registration_identifier_type") or "", "")
 	authority = party.get("custom_legal_registration_authority") or ""
 	# For a passport the app keeps the issuing country in the authority field (see Flick).
 	passport_country = authority if reg_type == "PAS" else ""
-	return reg_type, party.get("custom_trade_license_number") or "", "" if passport_country else authority, passport_country
+	if reg_type == "TL" and not authority:
+		problems.append(_("{0}: Legal Registration Authority is required for a trade licence.").format(who))
+	if reg_type == "PAS" and not passport_country:
+		problems.append(_("{0}: enter the passport's issuing country code in Legal Registration Authority.").format(who))
+	return reg_type, reg_no, "" if passport_country else authority, passport_country
 
 
 def _address(address):
-	"""Common address keys; address may be None."""
+	"""Common address keys; address may be None. Microvista: a UAE address
+	sends only the emirate code (uaeStateCodes), a foreign one only the
+	country subdivision, never both."""
 	address = address or frappe._dict()
-	emirate = address.get("emirate") or ""
+	country = country_code(address.get("country")) or "AE"
+	uae = country == "AE"
 	return {
 		"line1": address.get("address_line1") or "",
 		"line2": address.get("address_line2") or "",
 		"city": address.get("city") or "",
 		"post_code": address.get("pincode") or "",
-		"country": country_code(address.get("country")) or "AE",
-		"subdivision": emirate or address.get("state") or "",
-		"emirate_code": emirate_code(emirate) or "",
+		"country": country,
+		"subdivision": "" if uae else (address.get("state") or address.get("city") or ""),
+		"emirate_code": (emirate_code(address.get("emirate")) or "") if uae else "",
 		"email": address.get("email_id") or "",
 		"phone": address.get("phone") or "",
 	}
 
 
-def seller_block(company, address, tin):
-	reg_type, reg_no, authority, passport_country = _legal_registration(company)
+def seller_block(company, address, tin, problems):
+	reg_type, reg_no, authority, passport_country = _legal_registration(company, problems, _("Company"))
 	a = _address(address)
+	if a["country"] == "AE" and not a["emirate_code"]:
+		problems.append(_("Company address: select the Emirate."))
 	return {
 		**BLANK_SELLER,
 		"name": company.company_name,
@@ -224,13 +239,17 @@ def buyer_endpoint(tin, country, flags):
 	return tin or BUYER_NOT_ON_NETWORK
 
 
-def buyer_block(customer, address, flags="00000000"):
-	reg_type, reg_no, authority, passport_country = _legal_registration(customer)
+def buyer_block(customer, address, flags, type_code, problems):
+	reg_type, reg_no, authority, passport_country = _legal_registration(customer, problems, _("Customer"))
 	a = _address(address)
 	tin = tin_from_trn(customer.get("custom_peppol_id") or customer.get("tax_id"))
 	endpoint = buyer_endpoint(tin, a["country"], flags)
 	if flags[FLAG_FREE_ZONE] == "1" and not customer.get("custom_fz_beneficiary_id"):
-		frappe.throw(_("Set FZ Beneficiary ID on Customer {0} for a Free Trade Zone invoice.").format(customer.name))
+		problems.append(_("Customer: FZ Beneficiary ID is required for a Free Trade Zone invoice."))
+	if not reg_no and (type_code in (COMMERCIAL_INVOICE, COMMERCIAL_CREDIT_NOTE) or endpoint != tin):
+		problems.append(_("Customer: Legal Registration number is required for an out-of-scope invoice or a buyer on a predefined endpoint (deemed supply, export, no TIN)."))
+	if a["country"] == "AE" and not a["emirate_code"]:
+		problems.append(_("Customer address: select the Emirate."))
 	return {
 		**BLANK_BUYER,
 		"buyerName": customer.customer_name,
@@ -256,10 +275,42 @@ def buyer_block(customer, address, flags="00000000"):
 	}
 
 
-def item_block(idx, item, tax, conversion_rate):
-	"""tax: {"category", "rate", "exemption_code", "exemption_text", "rcm_code"}."""
+def delivery_block(address, flags, problems):
+	"""Required for exports and e-commerce (address, city, country, emirate or subdivision)."""
+	if "1" not in (flags[FLAG_EXPORT], flags[FLAG_ECOMMERCE]):
+		return dict(BLANK_DELIVERY)
+	a = _address(address)
+	if not (address and a["line1"] and a["city"]):
+		problems.append(_("Shipping address with address line and city is required for an export or e-commerce invoice."))
+	if flags[FLAG_EXPORT] == "1" and a["country"] == "AE":
+		problems.append(_("Export invoice: the shipping address country must not be the UAE."))
+	return {
+		**BLANK_DELIVERY,
+		"deliverToAddressLine1": a["line1"],
+		"deliverToAddressLine2": a["line2"],
+		"deliverToCity": a["city"],
+		"deliverToPostCode": a["post_code"],
+		"deliverToCountrySubdivision": a["subdivision"],
+		"deliverToCountryCode": a["country"],
+		"uaeStateCodes": a["emirate_code"],
+	}
+
+
+def item_block(idx, item, tax, conversion_rate, problems):
+	"""tax: {"category", "rate", "exemption_code", "exemption_text", "rcm_code", "standard_id"}."""
 	item_type = (item.get("custom_item_type_codes") or "")[:1]
 	hs_code = item.get("custom_hs_code_") or ""
+	sac_code = item.get("custom_sac_code") or ""
+	who = _("Row {0} ({1})").format(idx, item.get("item_code") or item.item_name)
+	if item_type in ("G", "B") and not hs_code:
+		problems.append(_("{0}: HS code is required for goods.").format(who))
+	if item_type in ("S", "B") and not sac_code:
+		problems.append(_("{0}: SAC code is required for services.").format(who))
+	if tax["category"] == "E" and not (tax.get("exemption_code") and tax.get("exemption_text")):
+		problems.append(_("{0}: VAT exemption reason is required for an exempt line.").format(who))
+	if tax["category"] == "AE" and not (tax.get("rcm_code") and tax.get("standard_id")):
+		problems.append(_("{0}: reverse charge needs the RCM nature code (Item Tax Template) and a barcode / GTIN on the Item.").format(who))
+
 	net_amount = money(item.net_amount)
 	vat = 0 if tax["category"] in NO_VAT_AMOUNT else r2(net_amount * flt(tax["rate"]) / 100)
 	gross_price = money(item.get("price_list_rate") or item.rate)
@@ -269,9 +320,10 @@ def item_block(idx, item, tax, conversion_rate):
 		"invoiceLineIdentifier": str(idx),
 		"itemType": item_type,
 		"typeOfGoodsOrServicesSubjectToRCM": tax.get("rcm_code") or "",
+		"itemStandardIdentifier": tax.get("standard_id") or "",
 		"itemClassificationSchemeIdentifier": "HS" if hs_code else "",
 		"itemClassificationIdentifier": hs_code,
-		"serviceAccountingCode": item.get("custom_sac_code") or "",
+		"serviceAccountingCode": sac_code,
 		"itemName": item.item_name,
 		"itemDescription": strip_html(item.get("description") or item.item_name).strip(),
 		"itemGrossPrice": gross_price,
@@ -325,27 +377,61 @@ def detail_block(items, conversion_rate, rounding_adjustment=0):
 
 
 def invoice_type(doc, categories):
-	"""380 tax invoice / 381 credit note; 480 / 81 when nothing is subject to VAT (same rule as Flick)."""
-	commercial = categories == {"O"}
+	"""380 / 381, or 480 / 81 when every line is exempt or not subject to VAT:
+	Microvista refuses a 380 / 381 whose lines are only E and / or O."""
+	commercial = bool(categories) and categories <= {"E", "O"}
 	if doc.get("is_return"):
 		return COMMERCIAL_CREDIT_NOTE if commercial else CREDIT_NOTE
 	return COMMERCIAL_INVOICE if commercial else TAX_INVOICE
 
 
-def build_payload(doc, company, customer, company_address, customer_address, line_taxes, tin, payment_means=None, original_date=None):
-	"""Pure builder. line_taxes: one tax dict per doc.items row (see item_block)."""
+def payment_block(doc, flags, payment_means, bank, problems):
+	"""Credit notes carry no payment means and no due date (Microvista attribute file)."""
+	if doc.get("is_return"):
+		return {**BLANK_PAYMENT, "paymentMeansTypeCode": ""}
+	code = payment_means or DEFAULT_PAYMENT_MEANS
+	payment = {
+		**BLANK_PAYMENT,
+		"paymentMeansTypeCode": code,
+		"paymentDueDate": str(doc.get("due_date") or doc.posting_date),
+	}
+	if code == CREDIT_TRANSFER:
+		if not (bank and bank.get("iban")):
+			problems.append(_("Payment by credit transfer needs the company's default Bank Account with an IBAN."))
+		else:
+			payment.update({
+				"paymentAccountIdentifier": bank["iban"],
+				# ponytail: scheme for the account id; Microvista's incoming sample uses "IBAN". Confirm in sandbox.
+				"schemeIdentifier": "IBAN",
+				"paymentAccountName": bank.get("account_name") or "",
+				"paymentServiceProviderIdentifier": bank.get("bank") or "",
+			})
+	return payment
+
+
+def build_payload(doc, company, customer, company_address, customer_address, line_taxes, tin,
+		payment_means=None, original_date=None, shipping_address=None, bank=None):
+	"""Pure builder. line_taxes: one tax dict per doc.items row (see item_block).
+	Every rule Microvista documents is checked first and reported together."""
+	problems = []
 	conversion_rate = flt(doc.get("conversion_rate")) or 1
-	items = [item_block(i, row, line_taxes[i - 1], conversion_rate) for i, row in enumerate(doc.get("items"), 1)]
 	flags = transaction_type_flags(doc)
+	type_code = invoice_type(doc, {t["category"] for t in line_taxes})
+	items = [item_block(i, row, line_taxes[i - 1], conversion_rate, problems) for i, row in enumerate(doc.get("items"), 1)]
+
 	principal = doc.get("custom_principal_id") or ""
 	if flags[FLAG_AGENT] == "1" and not principal:
-		frappe.throw(_("Enter the Principal TRN on {0} for Disclosed Agent Billing.").format(doc.name))
+		problems.append(_("Principal TRN is required for Disclosed Agent Billing."))
+	if any(t["category"] == "AE" for t in line_taxes) and not customer.get("tax_id"):
+		problems.append(_("Customer: TRN (Tax ID) is required for a reverse charge invoice."))
+	if (doc.get("custom_frequency_billing_code_list") or "") == "OTH" and not doc.get("custom_invoice_note"):
+		problems.append(_("Invoice Note is required when Frequency of Billing is OTH."))
 
 	invoice = {
 		**BLANK_INVOICE,
 		"invoiceNumber": doc.name,
 		"invoiceIssueDate": str(doc.posting_date),
-		"invoiceTypeCode": invoice_type(doc, {t["category"] for t in line_taxes}),
+		"invoiceTypeCode": type_code,
 		"invoiceTransactionTypeCode": flags,
 		"principleID": principal,
 		"invoiceCurrencyCode": doc.currency,
@@ -357,34 +443,35 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 		"invoiceNote": doc.get("custom_invoice_note") or "",
 	}
 	if doc.get("is_return"):
-		reason = doc.get("custom_credit_note_reason_code")
-		if not reason:
-			frappe.throw(_("Select a Credit Note Reason Code on {0}.").format(doc.name))
-		invoice["creditNoteReasonCode"] = split_code(reason)[0]
+		reason = split_code(doc.get("custom_credit_note_reason_code") or "")[0]
 		original = doc.get("return_against") or doc.get("custom_return_against_for_einvoice")
+		if not reason:
+			problems.append(_("Select a Credit Note Reason Code."))
+		if not original and reason != "VD":
+			problems.append(_("A credit note needs the original invoice (Return Against) unless the reason is VD."))
+		invoice["creditNoteReasonCode"] = reason
 		if original:
 			invoice["precedingInvoices"] = [{
 				"precedingInvoiceReference": original,
 				"precedingInvoiceIssueDate": str(original_date) if original_date else None,
 			}]
 
-	return {
+	payload = {
 		"invoice": invoice,
-		"seller": seller_block(company, company_address, tin),
-		"buyer": buyer_block(customer, customer_address, flags),
+		"seller": seller_block(company, company_address, tin, problems),
+		"buyer": buyer_block(customer, customer_address, flags, type_code, problems),
 		"invoiceDetail": detail_block(items, conversion_rate, doc.get("rounding_adjustment")),
-		"delivery": dict(BLANK_DELIVERY),
-		"payment": {
-			**BLANK_PAYMENT,
-			"paymentMeansTypeCode": payment_means or DEFAULT_PAYMENT_MEANS,
-			"paymentDueDate": str(doc.get("due_date") or doc.posting_date),
-		},
+		"delivery": delivery_block(shipping_address or customer_address, flags, problems),
+		"payment": payment_block(doc, flags, payment_means, bank, problems),
 		"items": items,
 		"additionalDocumentDetails": {
 			**BLANK_ADDITIONAL,
 			"purchaseOrderReference": doc.get("po_no") or "",
 		},
 	}
+	if problems:
+		frappe.throw("<br>".join(f"• {p}" for p in problems), title=_("Fix before sending to Microvista"))
+	return payload
 
 
 # ---------------------------------------------------------------- loading from the site
@@ -406,8 +493,11 @@ def _line_tax(doc, item, default_rate):
 	tax = {"category": category, "rate": flt(rate)}
 	if category == "E" and source.get("custom_vat_exemption_reason_code"):
 		tax["exemption_code"], tax["exemption_text"] = split_code(source.custom_vat_exemption_reason_code)
-	if category == "AE" and source.get("custom_rcm_nature_code"):
-		tax["rcm_code"] = split_code(source.custom_rcm_nature_code)[0]
+	if category == "AE":
+		if source.get("custom_rcm_nature_code"):
+			tax["rcm_code"] = split_code(source.custom_rcm_nature_code)[0]
+		# Microvista's "item standard identifier" is the GTIN: the item's barcode.
+		tax["standard_id"] = frappe.db.get_value("Item Barcode", {"parent": item.item_code}, "barcode")
 	return tax
 
 
@@ -420,6 +510,25 @@ def _payment_means(doc):
 	return None
 
 
+def _classification_from_item_master(doc):
+	"""Item type / HS / SAC from the Item master, the source of truth. The invoice
+	row's copy can be stale: its Select has no blank option, so a row created by
+	code starts as "G - Goods" and fetch_if_empty never overwrites it."""
+	fields = ("custom_item_type_codes", "custom_hs_code_", "custom_sac_code")
+	for row in doc.items:
+		master = frappe.db.get_value("Item", row.item_code, fields, as_dict=True) or {}
+		for field in fields:
+			if master.get(field):
+				row.set(field, master[field])
+
+
+def _company_bank(company):
+	"""The company's default bank account (for credit transfer), else its only one."""
+	filters = {"company": company, "is_company_account": 1}
+	name = frappe.db.get_value("Bank Account", {**filters, "is_default": 1}) or frappe.db.get_value("Bank Account", filters)
+	return frappe.db.get_value("Bank Account", name, ["iban", "account_name", "bank"], as_dict=True) if name else None
+
+
 def sales_payload(doc, tin):
 	company = frappe.get_cached_doc("Company", doc.company)
 	customer = frappe.get_cached_doc("Customer", doc.customer)
@@ -428,13 +537,18 @@ def sales_payload(doc, tin):
 	if not customer_address_name:
 		frappe.throw(_("Customer {0} has no address.").format(customer.name))
 	customer_address = frappe.get_doc("Address", customer_address_name)
+	shipping = doc.get("shipping_address_name")
+	shipping_address = frappe.get_doc("Address", shipping) if shipping and shipping != customer_address_name else None
 
 	default_rate = doc.taxes[0].rate if doc.get("taxes") else 0
 	line_taxes = [_line_tax(doc, item, default_rate) for item in doc.items]
+	_classification_from_item_master(doc)
 	original_date = (
 		frappe.db.get_value("Sales Invoice", doc.return_against, "posting_date") if doc.get("return_against") else None
 	)
+	payment_means = _payment_means(doc)
 	return build_payload(
 		doc, company, customer, company_address, customer_address, line_taxes, tin,
-		payment_means=_payment_means(doc), original_date=original_date,
+		payment_means=payment_means, original_date=original_date, shipping_address=shipping_address,
+		bank=_company_bank(doc.company) if payment_means == CREDIT_TRANSFER else None,
 	)
