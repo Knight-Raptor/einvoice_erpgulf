@@ -77,7 +77,10 @@ class MicrovistaAdapter(BaseAdapter):
 		return f"/api/einvoice/v{API_VERSION}/{endpoint}"
 
 	def _fetch_token(self):
-		api_secret, secret_key, _client_code = self._credentials()
+		# generate-authtoken needs only apiSecret, secretKey and TIN; the Client Code is for the other calls.
+		api_secret, secret_key, _client_code = self._credentials_optional()
+		if not (api_secret and secret_key):
+			frappe.throw(_("Enter API Key (Microvista API Key) and API Secret (Microvista Secret Key) on E-Invoice Provider Settings {0}.").format(self.settings.name))
 		response = requests.post(
 			self._url("/api/auth/generate-authtoken"),
 			json={"apiSecret": api_secret, "secretKey": secret_key, "tin": self._tin()},
