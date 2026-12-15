@@ -95,6 +95,7 @@
         },
         {
             "depends_on": "eval:doc.auth_type==\"oauth2\" || doc.provider==\"Microvista Technologies LLC\"",
+            "description": "Microvista: the Client Code (x-clientCode)",
             "fieldname": "client_id",
             "fieldtype": "Data",
             "label": "Client ID"

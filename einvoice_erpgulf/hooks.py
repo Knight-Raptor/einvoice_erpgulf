@@ -140,7 +140,10 @@ doc_events = {
     },
     "Sales Invoice": {
         "on_submit": "einvoice_erpgulf.core.submit_sales.generate_and_send_einvoice",
-        "before_submit": "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
+        "before_submit": [
+            "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
+            "einvoice_erpgulf.countries.ae.providers.microvista.api.validate_before_submit",
+        ],
         "before_cancel": "einvoice_erpgulf.core.validation.block_cancel_if_reported",
     },
     "Purchase Invoice": {

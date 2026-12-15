@@ -18,6 +18,8 @@ from einvoice_erpgulf.countries.ae.providers.microvista.invoice_json import (
 	BLANK_ITEM,
 	BLANK_SELLER,
 	build_payload,
+	is_tin,
+	is_trn,
 )
 
 COMPANY = _dict(
@@ -189,6 +191,22 @@ def test_microvista_validation_rules():
 		raise
 	except Exception:
 		pass
+
+
+def test_trn_tin_format_and_invoice_period():
+	assert is_trn("100000166600003") and not is_trn("100000166600004") and not is_trn("12345")
+	assert is_tin("1000001666") and not is_tin("2000001666") and not is_tin("100000166")
+	bad_customer = _dict(CUSTOMER, tax_id="12345")
+	try:
+		build_payload(invoice([item(1, 10, 10)]), COMPANY, bad_customer, ADDRESS, ADDRESS, [STANDARD], "1000001666")
+		raise AssertionError("malformed TRN must fail")
+	except AssertionError:
+		raise
+	except Exception:
+		pass
+	summary = build(invoice([item(1, 10, 10)], from_date="2026-11-01", to_date="2026-11-30",
+		custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
+	assert (summary["invoice"]["invoicingPeriodStartDate"], summary["invoice"]["invoicingPeriodEndDate"]) == ("2026-11-01", "2026-11-30")
 
 
 def test_duplicate_recovery_picks_live_row():

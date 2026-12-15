@@ -8,6 +8,8 @@ build_payload() is pure (docs in, dict out) so it can be checked without a
 site; sales_payload() loads the docs and is what the adapter calls.
 """
 
+import re
+
 import frappe
 from frappe import _
 from frappe.utils import flt, strip_html
@@ -162,6 +164,16 @@ def money(value):
 	return abs(r2(value))
 
 
+def is_trn(value):
+	"""UAE TRN: 15 digits, starting with 1 and ending with 03 (Microvista validation)."""
+	return bool(re.fullmatch(r"1\d{12}03", value or ""))
+
+
+def is_tin(value):
+	"""UAE TIN: 10 digits starting with 1."""
+	return bool(re.fullmatch(r"1\d{9}", value or ""))
+
+
 def _legal_registration(party, problems, who):
 	"""(type code, number, authority, passport country) from the custom_*
 	legal registration fields on Company / Customer. Microvista: a trade
@@ -206,6 +218,10 @@ def seller_block(company, address, tin, problems):
 	a = _address(address)
 	if a["country"] == "AE" and not a["emirate_code"]:
 		problems.append(_("Company address: select the Emirate."))
+	if not is_trn(company.get("tax_id")):
+		problems.append(_("Company: Tax ID must be the 15-digit TRN (starts with 1, ends with 03)."))
+	if not is_tin(tin):
+		problems.append(_("TIN {0} must be 10 digits starting with 1 (Participant ID on E-Invoice Provider Settings).").format(tin))
 	return {
 		**BLANK_SELLER,
 		"name": company.company_name,
@@ -250,6 +266,8 @@ def buyer_block(customer, address, flags, type_code, problems):
 		problems.append(_("Customer: Legal Registration number is required for an out-of-scope invoice or a buyer on a predefined endpoint (deemed supply, export, no TIN)."))
 	if a["country"] == "AE" and not a["emirate_code"]:
 		problems.append(_("Customer address: select the Emirate."))
+	if customer.get("tax_id") and not is_trn(customer.tax_id):
+		problems.append(_("Customer: Tax ID must be the 15-digit TRN (starts with 1, ends with 03)."))
 	return {
 		**BLANK_BUYER,
 		"buyerName": customer.customer_name,
@@ -438,8 +456,9 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 		"currencyExchangeRate": conversion_rate,
 		# Same as Flick (live with the FTA): frequency plus a posting -> due date period on every invoice.
 		"frequencyOfBilling": doc.get("custom_frequency_billing_code_list") or "",
-		"invoicingPeriodStartDate": str(doc.posting_date),
-		"invoicingPeriodEndDate": str(doc.get("due_date") or doc.posting_date),
+		# ERPNext's own invoice period (From / To Date) when set, e.g. summary or continuous supply.
+		"invoicingPeriodStartDate": str(doc.get("from_date") or doc.posting_date),
+		"invoicingPeriodEndDate": str(doc.get("to_date") or doc.get("due_date") or doc.posting_date),
 		"invoiceNote": doc.get("custom_invoice_note") or "",
 	}
 	if doc.get("is_return"):
