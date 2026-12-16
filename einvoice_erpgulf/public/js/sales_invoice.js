@@ -5,6 +5,8 @@ frappe.ui.form.on("Sales Invoice", {
         if (
             frm.doc.docstatus === 1 &&
             (
+                // empty too: invoices made before the app was installed have no status yet
+                !frm.doc.custom_einvoice_status ||
                 frm.doc.custom_einvoice_status === "Not Submitted" ||
                 ["failed", "rejected"].includes((frm.doc.custom_reporting_status || "").toLowerCase())
             )
