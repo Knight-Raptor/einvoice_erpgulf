@@ -186,6 +186,8 @@ class MicrovistaAdapter(BaseAdapter):
 		data = body.get("data") if isinstance(body.get("data"), dict) else None
 		if status == "rejected" and data is not None and not data.get("invoiceErrors"):
 			data["invoiceErrors"] = self.get_invoice_errors(doc)
+		if status == "rejected" and (doc.get("custom_reporting_status") or "").lower() != "rejected":
+			notify_rejected(doc, (data or {}).get("invoiceErrors") or [])
 		return {"http_status": http_status, "response": body, "reporting_status": status}
 
 	def get_status_from_document_status(self, body):
@@ -351,6 +353,26 @@ class MicrovistaAdapter(BaseAdapter):
 				)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return found
+
+
+def notify_rejected(doc, errors):
+	"""Bell notification (and email, per the user's notification settings) to whoever
+	created / last changed the invoice, the first time Microvista rejects it."""
+	from frappe.desk.doctype.notification_log.notification_log import make_notification_logs
+
+	texts = [(e.get("errorText") or e.get("ErrorText") or "") for e in errors if isinstance(e, dict)]
+	reasons = "".join(f"<li>{frappe.utils.escape_html(t)}</li>" for t in texts[:5] if t)
+	try:
+		make_notification_logs({
+			"type": "Alert",
+			"document_type": doc.doctype,
+			"document_name": doc.name,
+			"subject": _("E-invoice {0} was rejected by Microvista").format(doc.name),
+			"email_content": _("Fix the data and send it again (Microvista → Errors on the invoice shows the details).")
+				+ (f"<ul>{reasons}</ul>" if reasons else ""),
+		}, list({doc.owner, doc.modified_by} - {None, "Guest"}))
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "Microvista Rejection Notification Failed")
 
 
 def save_incoming(data, invoice_id=None):

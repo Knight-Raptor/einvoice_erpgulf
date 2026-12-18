@@ -39,7 +39,8 @@ then **Microvista → Generate API Keys** (the new keys are saved on the row; th
   On submit the invoice is sent; the JSON sent is attached to the invoice.
 - **Status**: webhook (instant) or every 5 minutes; *reported* once delivered to the buyer and the FTA.
   A reported invoice cannot be cancelled — issue a credit note.
-- **Rejected**: Microvista → **Errors** shows the rules broken. If it failed at Microvista itself (Error from C2):
+- **Rejected**: the invoice's creator gets an ERPNext notification (and email, per their notification settings).
+  Microvista → **Errors** shows the rules broken. If it failed at Microvista itself (Error from C2):
   **Delete at Microvista**, fix the data, **Send Invoice** again (same number). Otherwise cancel and amend.
 - **View in Microvista**: Microvista's stored copy with its totals compared to ERPNext.
 - **Supplier invoices**: arrive by webhook or every 30 minutes as *E-Invoice Incoming Invoice*; on a new
