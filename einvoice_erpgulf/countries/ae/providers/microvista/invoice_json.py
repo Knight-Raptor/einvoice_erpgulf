@@ -216,6 +216,9 @@ def _address(address):
 
 def seller_block(company, address, tin, problems):
 	reg_type, reg_no, authority, passport_country = _legal_registration(company, problems, _("Company"))
+	if not (reg_type and reg_no):
+		# Mandatory for the seller in Microvista's attribute file (and refused by its API without it).
+		problems.append(_("Company: enter the Legal Registration type and number (trade licence) on the Company."))
 	a = _address(address)
 	if a["country"] == "AE" and not a["emirate_code"]:
 		problems.append(_("Company address: select the Emirate."))

@@ -185,6 +185,14 @@ def test_microvista_validation_rules():
 	must_fail(invoice([item(1, 10, 10)], payments=[]), [STANDARD], payment_means="30")  # credit transfer without IBAN
 	paid = build(invoice([item(1, 10, 10)]), [STANDARD], payment_means="30", bank={"iban": "AE070331234567890123456", "account_name": "Main", "bank": "ENBD"})
 	assert (paid["payment"]["paymentAccountIdentifier"], paid["payment"]["schemeIdentifier"]) == ("AE070331234567890123456", "IBAN")
+	no_licence = _dict(COMPANY, custom_trade_license_number="")
+	try:
+		build_payload(plain, no_licence, CUSTOMER, ADDRESS, ADDRESS, [STANDARD], "1000001666")
+		raise AssertionError("seller without trade licence must fail")
+	except AssertionError:
+		raise
+	except Exception:
+		pass
 	no_authority = _dict(COMPANY, custom_legal_registration_authority="")
 	try:
 		build_payload(plain, no_authority, CUSTOMER, ADDRESS, ADDRESS, [STANDARD], "1000001666")
