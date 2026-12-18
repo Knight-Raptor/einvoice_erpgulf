@@ -9,7 +9,7 @@ E-Invoice Provider Settings, Auth Type "api_key":
 
 Behaviour seen on Microvista's sandbox (documented by the open-source
 wahni-green/uae_compliance project, Oct 2026), where it differs from the doc:
-- the auth token lives 360 *seconds*, not minutes;
+- the token's real lifetime is read from its JWT "exp" (UAT, Dec 2026: 6 hours);
 - a reused invoice number answers statusCode 3 "... already exists", including
   when our first attempt reached Microvista but its answer did not reach us;
 - PINT-AE rule failures arrive later, as a failed status plus get-invoice-errors;
@@ -17,7 +17,9 @@ wahni-green/uae_compliance project, Oct 2026), where it differs from the doc:
 - there is no XML / PDF download and no accept / dispute for received invoices.
 """
 
+import base64
 import json
+import time
 
 import frappe
 import requests
@@ -28,8 +30,9 @@ from einvoice_erpgulf.core.base import BaseAdapter
 from einvoice_erpgulf.countries.ae.profile import tin_from_trn
 from einvoice_erpgulf.countries.ae.providers.microvista import invoice_json
 
-API_VERSION = "1"
-TOKEN_TTL_SEC = 5 * 60  # token lives 6 minutes; renew a minute early
+API_VERSION = "1.0"  # confirmed by Microvista (Dec 2026)
+TOKEN_TTL_SEC = 5 * 60  # fallback when the token's expiry cannot be read
+TOKEN_RENEW_EARLY_SEC = 60
 TIMEOUT = 60
 PAGE_SIZE = 100
 INBOUND_DAYS = 30
@@ -91,7 +94,7 @@ class MicrovistaAdapter(BaseAdapter):
 		token = data.get("access_token")
 		if not token:
 			frappe.throw(_("Microvista did not issue a token: {0}").format(body.get("message") or response.text))
-		self.set_cached_token(token, TOKEN_TTL_SEC)
+		self.set_cached_token(token, token_ttl(token))
 		return token
 
 	def get_auth_headers(self, extra=None):
@@ -391,6 +394,17 @@ def problems(body):
 	for field, messages in (body.get("errors") or {}).items():
 		out += [f"{field}: {m}" for m in messages]
 	return out
+
+
+def token_ttl(token, now=None):
+	"""Seconds to cache a token: its JWT expiry minus a minute, else the fallback."""
+	try:
+		payload = token.split(".")[1]
+		exp = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("exp")
+		ttl = int(exp) - int(now or time.time()) - TOKEN_RENEW_EARLY_SEC
+		return ttl if ttl > 0 else TOKEN_TTL_SEC
+	except Exception:
+		return TOKEN_TTL_SEC
 
 
 def pick_invoice_id(rows, invoice_number):

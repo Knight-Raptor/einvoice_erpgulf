@@ -13,6 +13,7 @@ from einvoice_erpgulf.countries.ae.providers.microvista.adapter import (
 	pick_invoice_id,
 	problems,
 	status_from_body,
+	token_ttl,
 )
 from einvoice_erpgulf.countries.ae.providers.microvista.invoice_json import (
 	BLANK_ITEM,
@@ -262,6 +263,13 @@ def test_documented_webhook_samples():
 	assert map_status(None, status["invoicestatusdata"]["invoicestatus"]) == "rejected"
 	ok = json.load(open(f"{folder}/webhook for status.txt"))
 	assert map_status(None, ok["invoicestatusdata"]["invoicestatus"], ok["invoicestatusdata"]["ftastatus"]) == "reported"
+
+
+def test_token_ttl_from_jwt():
+	import base64, json
+	payload = base64.urlsafe_b64encode(json.dumps({"exp": 1_000_000 + 21600}).encode()).decode().rstrip("=")
+	assert token_ttl(f"h.{payload}.s", now=1_000_000) == 21600 - 60
+	assert token_ttl("not-a-jwt") == 300
 
 
 def test_webhook_reference_lookup():
