@@ -48,10 +48,15 @@ then **Microvista → Generate API Keys** (the new keys are saved on the row; th
 - **Daily check** (02:30): Microvista's list of yesterday and today against ERPNext; missing IDs are restored,
   anything else goes to the Error Log ("Microvista Reconciliation").
 
-## 4. Not supported by Microvista's API
+## 4. API Log
+Every call to Microvista is recorded in **E-Invoice API Log**: endpoint, invoice, user, HTTP code, Microvista
+statusCode, duration, request and response with secrets hidden. Open it from **Microvista → API Log** on an
+invoice or on the settings row. Rows older than 90 days are cleared automatically (change it in **Log Settings**).
+
+## 5. Not supported by Microvista's API
 Self-billing (Purchase Invoice 389 / 261), XML / PDF download, accepting or disputing a received invoice.
 
-## 5. Tests
+## 6. Tests
 ```bash
 env/bin/python apps/einvoice_erpgulf/einvoice_erpgulf/countries/ae/providers/microvista/test_microvista.py
 ```

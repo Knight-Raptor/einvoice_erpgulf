@@ -95,11 +95,21 @@ def anchor_sales_invoice_section():
 	frappe.db.set_value("Custom Field", name, "insert_after", anchor, update_modified=False)
 	frappe.clear_cache(doctype="Sales Invoice")
 
+def register_log_clearing():
+	"""Show E-Invoice API Log in Log Settings at once (its 90-day default is in hooks.py;
+	Frappe's daily clean-up would add it too, but only on its next run)."""
+	try:
+		frappe.get_single("Log Settings").save(ignore_permissions=True)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "E-Invoice Log Settings Registration Failed")
+
+
 def after_migrate():
 	anchor_company_tab()
 	anchor_sales_invoice_section()
 	sync_country_fields()
 	sync_provider_options()
+	register_log_clearing()
 
 
 after_install = after_migrate

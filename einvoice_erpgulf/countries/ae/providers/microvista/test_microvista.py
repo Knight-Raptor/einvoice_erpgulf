@@ -272,6 +272,16 @@ def test_token_ttl_from_jwt():
 	assert token_ttl("not-a-jwt") == 300
 
 
+def test_api_log_hides_secrets():
+	from einvoice_erpgulf.core.api_log import redact
+
+	hidden = redact({"apiSecret": "a", "secretKey": "b", "tin": "1050133857", "data": {"access_token": "jwt", "token_type": "Bearer"},
+		"password": "p", "rows": [{"x-apiSecret": "c", "invoiceNumber": "INV-1"}]})
+	assert hidden["apiSecret"] == hidden["secretKey"] == hidden["password"] == hidden["data"]["access_token"] == "***"
+	assert hidden["tin"] == "1050133857" and hidden["rows"][0]["invoiceNumber"] == "INV-1" and hidden["rows"][0]["x-apiSecret"] == "***"
+	assert hidden["data"]["token_type"] == "Bearer"
+
+
 def test_webhook_reference_lookup():
 	assert find_invoice_reference({"event": "status", "payload": {"InvoiceId": "abc"}}) == "abc"
 	assert find_invoice_reference([{"x": 1}, {"invoiceMasterId": "def"}]) == "def"

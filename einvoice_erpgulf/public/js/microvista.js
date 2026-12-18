@@ -18,9 +18,15 @@ function mv_table(rows, columns) {
 
 frappe.ui.form.on("Sales Invoice", {
 	async refresh(frm) {
-		if (frm.doc.docstatus !== 1 || !frm.doc.custom_document_id) return;
+		if (frm.doc.docstatus !== 1) return;
 		const { message } = await frappe.db.get_value("Company", frm.doc.company, "custom_einvoice_provider");
 		if (!message || message.custom_einvoice_provider !== MICROVISTA) return;
+
+		// Every call for this invoice, also when Microvista refused it on the spot (no ID yet).
+		frm.add_custom_button(__("API Log"), () => {
+			frappe.set_route("List", "E-Invoice API Log", { reference_doctype: frm.doctype, reference_name: frm.doc.name });
+		}, MV_GROUP);
+		if (!frm.doc.custom_document_id) return;
 
 		const args = { doctype: frm.doctype, invoice_name: frm.doc.name };
 
@@ -76,6 +82,10 @@ frappe.ui.form.on("E-Invoice Provider Settings", {
 	refresh(frm) {
 		if (frm.is_new() || frm.doc.provider !== MICROVISTA) return;
 		const settings = { provider_settings: frm.doc.name };
+
+		frm.add_custom_button(__("API Log"), () => {
+			frappe.set_route("List", "E-Invoice API Log", { provider_settings: frm.doc.name });
+		}, MV_GROUP);
 
 		frm.add_custom_button(__("Fetch Incoming Invoices"), async () => {
 			const r = await mv_call("fetch_incoming_now", settings, __("Fetching received invoices..."));

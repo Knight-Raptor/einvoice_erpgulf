@@ -26,6 +26,7 @@ import requests
 from frappe import _
 from frappe.utils import add_days, cint, getdate, now_datetime, today
 
+from einvoice_erpgulf.core.api_log import log_call
 from einvoice_erpgulf.core.base import BaseAdapter
 from einvoice_erpgulf.countries.ae.profile import tin_from_trn
 from einvoice_erpgulf.countries.ae.providers.microvista import invoice_json
@@ -84,16 +85,13 @@ class MicrovistaAdapter(BaseAdapter):
 		api_secret, secret_key, _client_code = self._credentials_optional()
 		if not (api_secret and secret_key):
 			frappe.throw(_("Enter API Key (Microvista API Key) and API Secret (Microvista Secret Key) on E-Invoice Provider Settings {0}.").format(self.settings.name))
-		response = requests.post(
-			self._url("/api/auth/generate-authtoken"),
-			json={"apiSecret": api_secret, "secretKey": secret_key, "tin": self._tin()},
-			timeout=TIMEOUT,
+		_status, body = self._http(
+			"/api/auth/generate-authtoken", {"apiSecret": api_secret, "secretKey": secret_key, "tin": self._tin()}
 		)
-		body = _json(response)
 		data = body.get("data") if isinstance(body.get("data"), dict) else {}
 		token = data.get("access_token")
 		if not token:
-			frappe.throw(_("Microvista did not issue a token: {0}").format(body.get("message") or response.text))
+			frappe.throw(_("Microvista did not issue a token: {0}").format(body.get("message")))
 		self.set_cached_token(token, token_ttl(token))
 		return token
 
@@ -109,19 +107,34 @@ class MicrovistaAdapter(BaseAdapter):
 			"x-clientCode": client_code,
 		}
 
-	def _post(self, path, payload=None, params=None):
+	def _http(self, path, payload=None, params=None, headers=None, ref=None):
+		"""One POST to Microvista, timed and written to the E-Invoice API Log
+		(secrets hidden). Returns (http_status, body); a network error is logged and raised."""
+		url = self._url(path)
+		started = time.monotonic()
+		try:
+			response = requests.post(
+				url, headers=headers, json=payload if payload is not None else {}, params=params, timeout=TIMEOUT
+			)
+		except requests.RequestException as e:
+			log_call(self.settings, path.rsplit("/", 1)[-1], url, payload, None, None,
+				int((time.monotonic() - started) * 1000), ref, error=f"{type(e).__name__}: {e}")
+			raise
+		body = _json(response)
+		log_call(self.settings, path.rsplit("/", 1)[-1], url if not params else f"{url}?{requests.compat.urlencode(params)}",
+			payload, body, response.status_code, int((time.monotonic() - started) * 1000), ref)
+		return response.status_code, body
+
+	def _post(self, path, payload=None, params=None, ref=None):
 		"""Authenticated POST returning (http_status, body). A rejected token is renewed once."""
 		for attempt in (1, 2):
-			response = requests.post(
-				self._url(path), headers=self.get_auth_headers(), json=payload if payload is not None else {},
-				params=params, timeout=TIMEOUT,
-			)
-			if response.status_code != 401 or attempt == 2:
-				return response.status_code, _json(response)
+			status, body = self._http(path, payload, params, self.get_auth_headers(), ref)
+			if status != 401 or attempt == 2:
+				return status, body
 			frappe.cache().delete_value(self._cache_key())
 
-	def _call(self, endpoint, payload=None, params=None):
-		return self._post(self._einvoice_path(endpoint), payload, params)
+	def _call(self, endpoint, payload=None, params=None, ref=None):
+		return self._post(self._einvoice_path(endpoint), payload, params, ref)
 
 	def verify_auth(self):
 		settings = self.settings
@@ -151,7 +164,7 @@ class MicrovistaAdapter(BaseAdapter):
 
 		payload = invoice_json.sales_payload(doc, self._tin())
 		self.save_outgoing_payload(doc, payload)
-		status_code, body = self._call("generate-invoice", payload)
+		status_code, body = self._call("generate-invoice", payload, ref=doc)
 
 		if body.get("statusCode") == 3 and any(DUPLICATE_MESSAGE in p.lower() for p in problems(body)):
 			existing = self.find_invoice_id(doc.name, doc.posting_date)
@@ -181,7 +194,7 @@ class MicrovistaAdapter(BaseAdapter):
 		return invoice_id
 
 	def get_document_status(self, doctype, doc):
-		http_status, body = self._call("get-invoice-status", params={"invoiceId": self._invoice_id(doc)})
+		http_status, body = self._call("get-invoice-status", params={"invoiceId": self._invoice_id(doc)}, ref=doc)
 		status = status_from_body(body)
 		data = body.get("data") if isinstance(body.get("data"), dict) else None
 		if status == "rejected" and data is not None and not data.get("invoiceErrors"):
@@ -194,15 +207,15 @@ class MicrovistaAdapter(BaseAdapter):
 		return status_from_body(body)
 
 	def get_invoice_errors(self, doc):
-		_status, body = self._call("get-invoice-errors", params={"invoiceId": self._invoice_id(doc)})
+		_status, body = self._call("get-invoice-errors", params={"invoiceId": self._invoice_id(doc)}, ref=doc)
 		return body.get("data") if isinstance(body.get("data"), list) else []
 
 	def get_invoice(self, doc):
-		_status, body = self._call("get-invoice-details-by-id", params={"invoiceId": self._invoice_id(doc)})
+		_status, body = self._call("get-invoice-details-by-id", params={"invoiceId": self._invoice_id(doc)}, ref=doc)
 		return body
 
 	def delete_invoice(self, doc):
-		_status, body = self._call("delete-invoice", params={"invoiceId": self._invoice_id(doc)})
+		_status, body = self._call("delete-invoice", params={"invoiceId": self._invoice_id(doc)}, ref=doc)
 		return body
 
 	def list_invoices(self, from_date, to_date, incoming=False):
@@ -280,16 +293,13 @@ class MicrovistaAdapter(BaseAdapter):
 			"clientCode": client_code,
 			"companyCode": details.get("company_code"),
 		}
-		response = requests.post(self._url("/api/auth/register"), json=payload, timeout=TIMEOUT)
-		return _json(response)
+		_status, body = self._http("/api/auth/register", payload)
+		return body
 
 	def generate_api_keys(self, email):
 		"""New apiSecret / secretKey for the TIN, saved straight into this row:
 		Microvista invalidates the previous pair immediately."""
-		response = requests.post(
-			self._url("/api/auth/generate-api-key"), json={"email": email, "tin": self._tin()}, timeout=TIMEOUT
-		)
-		body = _json(response)
+		_status, body = self._http("/api/auth/generate-api-key", {"email": email, "tin": self._tin()})
 		data = body.get("data") if isinstance(body.get("data"), dict) else {}
 		if data.get("apiSecret") and data.get("secretKey"):
 			self._save_settings(auth_type="api_key", api_key=data["apiSecret"], api_secret=data["secretKey"])

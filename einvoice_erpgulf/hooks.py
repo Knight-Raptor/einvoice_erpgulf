@@ -163,6 +163,11 @@ fixtures = [
     {"dt": "Custom Field", "filters": [["module", "=", "E-Invoice"]]},
 ]
 
+# Log Settings clears E-Invoice API Log rows older than this many days (editable there).
+default_log_clearing_doctypes = {
+    "E-Invoice API Log": 90,
+}
+
 
 # =====================================================================
 # Scheduler
