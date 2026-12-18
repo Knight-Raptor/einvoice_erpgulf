@@ -52,6 +52,9 @@ class MicrovistaAdapter(BaseAdapter):
 	AUTO_FETCH_DOCUMENTS_ON_SUBMIT = False
 	ATTACH_DOCUMENTS_IN_SYNC = False
 	FINAL_REPORTING_STATUSES = ("reported", "rejected", "withdrawn")
+	# Microvista's attribute file: address line 1, city and country are mandatory; email, phone
+	# and post code are optional (the UAE has no post codes). The emirate is checked separately.
+	REQUIRED_ADDRESS_FIELDS = ("address_line1", "city", "country")
 
 	# ---------------------------------------------------------------- connection
 	def _tin(self):

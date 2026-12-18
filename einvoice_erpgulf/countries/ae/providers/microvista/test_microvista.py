@@ -211,6 +211,10 @@ def test_trn_tin_format_and_invoice_period():
 		raise
 	except Exception:
 		pass
+	saudi = _dict(CUSTOMER, tax_id="311501989200003")  # foreign VAT number, not a UAE TRN
+	riyadh = _dict(address_line1="King Fahd Rd", city="Riyadh", country="Saudi Arabia", state="Riyadh")
+	assert build_payload(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXXXX1 : Export transaction"),
+		COMPANY, saudi, ADDRESS, riyadh, [{"category": "Z", "rate": 0}], "1000001666", shipping_address=riyadh)
 	summary = build(invoice([item(1, 10, 10)], from_date="2026-11-01", to_date="2026-11-30",
 		custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
 	assert (summary["invoice"]["invoicingPeriodStartDate"], summary["invoice"]["invoicingPeriodEndDate"]) == ("2026-11-01", "2026-11-30")

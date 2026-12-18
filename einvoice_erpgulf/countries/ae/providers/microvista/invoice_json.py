@@ -267,14 +267,14 @@ def buyer_block(customer, address, flags, type_code, problems):
 		problems.append(_("Customer: Legal Registration number is required for an out-of-scope invoice or a buyer on a predefined endpoint (deemed supply, export, no TIN)."))
 	if a["country"] == "AE" and not a["emirate_code"]:
 		problems.append(_("Customer address: select the Emirate."))
-	if customer.get("tax_id") and not is_trn(customer.tax_id):
+	if a["country"] == "AE" and customer.get("tax_id") and not is_trn(customer.tax_id.strip()):
 		problems.append(_("Customer: Tax ID must be the 15-digit TRN (starts with 1, ends with 03)."))
 	return {
 		**BLANK_BUYER,
 		"buyerName": customer.customer_name,
 		"tradingName": customer.customer_name,
 		"identifier": endpoint,
-		"vatIdentifier": customer.get("tax_id") or "",
+		"vatIdentifier": (customer.get("tax_id") or "").strip(),
 		"legalRegistrationIdentifierType": reg_type,
 		"legalRegistrationIdentifier": reg_no,
 		"authorityName": authority,

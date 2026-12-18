@@ -66,7 +66,11 @@ def validate_accredited_service_provider(doc, method=None):
             "Set up its credentials before submitting e-invoices."
         ).format(provider, doc.company))
 
-    validate_party_address(doc)
+    from einvoice_erpgulf.core.provider_settings import get_active_provider_settings
+    from einvoice_erpgulf.core.registry import get_adapter
+
+    adapter = get_adapter(get_active_provider_settings(doc.company))
+    validate_party_address(doc, getattr(adapter, "REQUIRED_ADDRESS_FIELDS", None))
 
 
 
@@ -80,7 +84,7 @@ def get_address_required_fields():
         ("phone", _("Phone")),
     ]
 
-def validate_party_address(doc):
+def validate_party_address(doc, required=None):
     """Customer (Sales) / Supplier (Purchase) address must have every field
     e-invoicing needs. Lists all missing fields in one message."""
     if doc.doctype == "Sales Invoice":
@@ -103,7 +107,9 @@ def validate_party_address(doc):
         )
 
     address = frappe.get_doc("Address", address_name)
-    missing = [label for field, label in get_address_required_fields() if not (address.get(field) or "").strip()]
+    # A provider can narrow the list to what its API really needs (adapter.REQUIRED_ADDRESS_FIELDS).
+    fields = [f for f in get_address_required_fields() if not required or f[0] in required]
+    missing = [label for field, label in fields if not (address.get(field) or "").strip()]
 
     # Emirate only for UAE addresses
     if (address.country or "").strip().lower() in ("united arab emirates", "uae") and not (
