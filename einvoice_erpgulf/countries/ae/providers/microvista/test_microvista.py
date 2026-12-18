@@ -194,6 +194,12 @@ def test_microvista_validation_rules():
 		pass
 
 
+def test_card_payment_and_out_of_scope_flags():
+	must_fail(invoice([item(1, 10, 10)]), [STANDARD], payment_means="54")
+	must_fail(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [{"category": "O", "rate": 0}])
+	assert build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
+
+
 def test_trn_tin_format_and_invoice_period():
 	assert is_trn("100000166600003") and not is_trn("100000166600004") and not is_trn("12345")
 	assert is_tin("1000001666") and not is_tin("2000001666") and not is_tin("100000166")

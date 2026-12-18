@@ -31,6 +31,7 @@ COMMERCIAL_INVOICE = "480"  # supply not subject to VAT (category O)
 COMMERCIAL_CREDIT_NOTE = "81"
 DEFAULT_PAYMENT_MEANS = "1"  # "Instrument not defined"
 CREDIT_TRANSFER = "30"
+CARD_PAYMENTS = ("54", "55")
 
 # Predefined PINT-AE buyer endpoints (scheme 0235)
 DEEMED_SUPPLY_BUYER = "9900000097"
@@ -415,6 +416,9 @@ def payment_block(doc, flags, payment_means, bank, problems):
 		"paymentMeansTypeCode": code,
 		"paymentDueDate": str(doc.get("due_date") or doc.posting_date),
 	}
+	if code in CARD_PAYMENTS:
+		# Microvista requires the card number, network and holder name, which ERPNext does not keep.
+		problems.append(_("Payment by credit / debit card needs card details Microvista requires but ERPNext does not store: use another Payment Means Code on the Mode of Payment (e.g. 1 - Instrument not defined)."))
 	if code == CREDIT_TRANSFER:
 		if not (bank and bank.get("iban")):
 			problems.append(_("Payment by credit transfer needs the company's default Bank Account with an IBAN."))
@@ -444,6 +448,8 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 		problems.append(_("Principal TRN is required for Disclosed Agent Billing."))
 	if any(t["category"] == "AE" for t in line_taxes) and not customer.get("tax_id"):
 		problems.append(_("Customer: TRN (Tax ID) is required for a reverse charge invoice."))
+	if type_code in (COMMERCIAL_INVOICE, COMMERCIAL_CREDIT_NOTE) and "1" in (flags[FLAG_SUMMARY], flags[FLAG_MARGIN], flags[FLAG_DEEMED]):
+		problems.append(_("An out-of-scope invoice (all lines exempt / not subject to VAT) cannot be a summary, margin scheme or deemed supply invoice."))
 	if (doc.get("custom_frequency_billing_code_list") or "") == "OTH" and not doc.get("custom_invoice_note"):
 		problems.append(_("Invoice Note is required when Frequency of Billing is OTH."))
 
