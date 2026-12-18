@@ -284,6 +284,18 @@ def test_documented_webhook_samples():
 	assert map_status(None, ok["invoicestatusdata"]["invoicestatus"], ok["invoicestatusdata"]["ftastatus"]) == "reported"
 
 
+def test_refusal_is_marked_failed():
+	from einvoice_erpgulf.countries.ae.providers.microvista.adapter import MicrovistaAdapter
+
+	parse = MicrovistaAdapter.parse_submit_response
+	refused = parse(None, 200, {"success": True, "statusCode": 3, "message": "Validation failed", "data": ["Seller legal registration identifier is required."]})
+	assert refused["reporting_status"] == "failed" and not refused["success"]
+	assert parse(None, 503, {"http_status": 503, "message": "Service Unavailable"})["reporting_status"] == "failed"
+	ok = parse(None, 200, {"success": True, "statusCode": 1, "data": "7e3a1544-79e6-46de-9116-ada880a8c1d4"})
+	assert ok["success"] and ok["reporting_status"] is None
+	assert parse(None, 200, {"success": False, "message": "Not sent: B2C"})["reporting_status"] is None  # deliberate skip
+
+
 def test_document_id_placeholder():
 	assert real_document_id("Not Submitted") is None and real_document_id("") is None and real_document_id(None) is None
 	assert real_document_id("7e3a1544-79e6-46de-9116-ada880a8c1d4") == "7e3a1544-79e6-46de-9116-ada880a8c1d4"

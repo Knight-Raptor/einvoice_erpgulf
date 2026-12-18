@@ -52,7 +52,7 @@ class MicrovistaAdapter(BaseAdapter):
 	# No XML / PDF download endpoint in Microvista's API.
 	AUTO_FETCH_DOCUMENTS_ON_SUBMIT = False
 	ATTACH_DOCUMENTS_IN_SYNC = False
-	FINAL_REPORTING_STATUSES = ("reported", "rejected", "withdrawn")
+	FINAL_REPORTING_STATUSES = ("reported", "rejected", "failed", "withdrawn")
 	# Microvista's attribute file: address line 1, city and country are mandatory; email, phone
 	# and post code are optional (the UAE has no post codes). The emirate is checked separately.
 	REQUIRED_ADDRESS_FIELDS = ("address_line1", "city", "country")
@@ -179,13 +179,15 @@ class MicrovistaAdapter(BaseAdapter):
 	def parse_submit_response(self, status_code, response_data):
 		"""Microvista answers 200 even for validation errors ("success": true,
 		"statusCode": 3), so only statusCode 1 with an invoice ID is a success.
-		A validation failure stays "Not Submitted" and can be sent again."""
+		A refusal is marked "failed" (dashboard, Send Invoice button, cancel allowed)
+		and stays "Not Submitted"; a deliberate skip (B2C, purchase) is left unmarked."""
 		body = response_data if isinstance(response_data, dict) else {}
 		invoice_id = body.get("data") if isinstance(body.get("data"), str) else None
 		success = status_code == 200 and body.get("statusCode") == 1 and bool(invoice_id)
+		refused = not success and ("statusCode" in body or not (200 <= (status_code or 0) < 300))
 		return {
 			"document_id": invoice_id if success else None,
-			"reporting_status": None,
+			"reporting_status": "failed" if refused else None,
 			"exchange_status": None,
 			"success": success,
 		}
