@@ -39,6 +39,7 @@ PAGE_SIZE = 100
 INBOUND_DAYS = 30
 WEBHOOK_HEADER = "X-ERPNext-Webhook-Key"
 DUPLICATE_MESSAGE = "already exists"
+NOT_SUBMITTED = "Not Submitted"  # default of the Document ID / E-Invoice Status fields
 C2_ERROR_CODE = 3  # failed at Microvista before submission: the only state delete-invoice accepts
 
 # invoicestatuscode -> custom_reporting_status
@@ -191,7 +192,7 @@ class MicrovistaAdapter(BaseAdapter):
 
 	# ---------------------------------------------------------------- status, errors, detail, delete
 	def _invoice_id(self, doc):
-		invoice_id = doc.get("custom_document_id")
+		invoice_id = real_document_id(doc.get("custom_document_id"))
 		if not invoice_id:
 			frappe.throw(_("{0} has no Microvista Invoice ID yet. Send it first.").format(doc.name))
 		return invoice_id
@@ -357,7 +358,7 @@ class MicrovistaAdapter(BaseAdapter):
 				found["missing_in_erpnext"].append(number)
 				continue
 			# Only fill a missing ID: an ID already on the invoice is from a newer (re)send.
-			if not current.custom_document_id:
+			if not real_document_id(current.custom_document_id):
 				frappe.db.set_value("Sales Invoice", number, {"custom_document_id": invoice_id, "custom_einvoice_status": "Success"})
 				found["linked"].append(number)
 				frappe.enqueue(
@@ -429,6 +430,12 @@ def problems(body):
 	for field, messages in (body.get("errors") or {}).items():
 		out += [f"{field}: {m}" for m in messages]
 	return out
+
+
+def real_document_id(value):
+	"""The app's Document ID field defaults to the text "Not Submitted"; that is not an ID."""
+	value = (value or "").strip()
+	return None if value in ("", NOT_SUBMITTED) else value
 
 
 def token_ttl(token, now=None):

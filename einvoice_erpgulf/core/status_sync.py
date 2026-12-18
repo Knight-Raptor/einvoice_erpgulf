@@ -87,11 +87,13 @@ def sync_pending_invoices():
     for doctype in INVOICE_DOCTYPES:
         rows = frappe.get_all(
             doctype,
-            filters={
-                "docstatus": 1,
-                "custom_document_id": ["is", "set"],
-                "posting_date": [">=", since],
-            },
+            filters=[
+                [doctype, "docstatus", "=", 1],
+                [doctype, "custom_document_id", "is", "set"],
+                # the field's default is the text "Not Submitted", which is not an ID
+                [doctype, "custom_document_id", "!=", "Not Submitted"],
+                [doctype, "posting_date", ">=", since],
+            ],
             or_filters=[
                 [doctype, "custom_reporting_status", "is", "not set"],
                 [doctype, "custom_reporting_status", "not in", list(DEFAULT_FINAL_STATUSES)],

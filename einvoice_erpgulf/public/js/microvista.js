@@ -26,7 +26,8 @@ frappe.ui.form.on("Sales Invoice", {
 		frm.add_custom_button(__("API Log"), () => {
 			frappe.set_route("List", "E-Invoice API Log", { reference_doctype: frm.doctype, reference_name: frm.doc.name });
 		}, MV_GROUP);
-		if (!frm.doc.custom_document_id) return;
+		// The Document ID field defaults to the text "Not Submitted"; only a real ID means it was sent.
+		if (!frm.doc.custom_document_id || frm.doc.custom_document_id === "Not Submitted") return;
 
 		const args = { doctype: frm.doctype, invoice_name: frm.doc.name };
 
