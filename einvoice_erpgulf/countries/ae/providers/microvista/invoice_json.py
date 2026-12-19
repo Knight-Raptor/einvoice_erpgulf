@@ -93,8 +93,10 @@ BLANK_DETAIL = {
 	"roundingAmount": None, "amountDueForPayment": 0,
 	"invoiceTotalTaxAmountInTaxAccountingCurrency": 0,
 	"taxCategoryTaxableAmount": 0, "taxCategoryTaxAmount": 0,
-	**{f"taxable{s}": 0 for s in CATEGORY_TOTALS.values()},
-	**{f"taxAmount{s}": 0 for s in CATEGORY_TOTALS.values()},
+	# null, not 0, for a category the invoice doesn't use: Microvista builds a VAT breakdown
+	# for every category that has a value (sandbox, Dec 2026: ibr-102-ae on an unused N).
+	**{f"taxable{s}": None for s in CATEGORY_TOTALS.values()},
+	**{f"taxAmount{s}": None for s in CATEGORY_TOTALS.values()},
 	"invoiceDetailDocuments": [],
 }
 
@@ -374,7 +376,7 @@ def detail_block(items, conversion_rate, rounding_adjustment=0):
 	tax_total = 0
 	for line in items:
 		suffix = CATEGORY_TOTALS[line["invoicedItemTaxCategoryCode"]]
-		detail[f"taxable{suffix}"] = r2(detail[f"taxable{suffix}"] + line["invoiceLineNetAmount"])
+		detail[f"taxable{suffix}"] = r2((detail[f"taxable{suffix}"] or 0) + line["invoiceLineNetAmount"])
 		net_total = r2(net_total + line["invoiceLineNetAmount"])
 
 	# Tax per category = taxable x rate, rounded once (EN 16931 BR-CO-17), not the sum of rounded lines.
@@ -447,6 +449,9 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 	items = [item_block(i, row, line_taxes[i - 1], conversion_rate, problems) for i, row in enumerate(doc.get("items"), 1)]
 
 	principal = doc.get("custom_principal_id") or ""
+	frequency = doc.get("custom_frequency_billing_code_list") or ""
+	if flags[FLAG_SUMMARY] == "1" and not frequency:
+		problems.append(_("Frequency of Billing is required for a summary invoice."))
 	if flags[FLAG_AGENT] == "1" and not principal:
 		problems.append(_("Principal TRN is required for Disclosed Agent Billing."))
 	if any(t["category"] == "AE" for t in line_taxes) and not customer.get("tax_id"):
@@ -465,11 +470,11 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 		"principleID": principal,
 		"invoiceCurrencyCode": doc.currency,
 		"currencyExchangeRate": conversion_rate,
-		# Same as Flick (live with the FTA): frequency plus a posting -> due date period on every invoice.
-		"frequencyOfBilling": doc.get("custom_frequency_billing_code_list") or "",
-		# ERPNext's own invoice period (From / To Date) when set, e.g. summary or continuous supply.
-		"invoicingPeriodStartDate": str(doc.get("from_date") or doc.posting_date),
-		"invoicingPeriodEndDate": str(doc.get("to_date") or doc.get("due_date") or doc.posting_date),
+		# The period goes with a billing frequency or not at all: Microvista refuses a period
+		# without one. ERPNext's own From / To Date win (summary, continuous supply).
+		"frequencyOfBilling": frequency,
+		"invoicingPeriodStartDate": str(doc.get("from_date") or doc.posting_date) if frequency else None,
+		"invoicingPeriodEndDate": str(doc.get("to_date") or doc.get("due_date") or doc.posting_date) if frequency else None,
 		"invoiceNote": doc.get("custom_invoice_note") or "",
 	}
 	if doc.get("is_return"):

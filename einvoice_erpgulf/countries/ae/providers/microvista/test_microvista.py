@@ -95,6 +95,8 @@ def test_mixed_categories():
 	p = build(invoice([item(1, 100, 100), item(1, 50, 50)]), [STANDARD, {"category": "Z", "rate": 0}])
 	d = p["invoiceDetail"]
 	assert (d["taxableStandardRate"], d["taxableZeroRated"], d["invoiceTotalTaxAmount"]) == (100, 50, 5)
+	# categories the invoice doesn't use are null, so Microvista builds no breakdown for them
+	assert d["taxableAdditionalVat"] is None and d["taxAmountExempt"] is None and d["taxableReverseCharge"] is None
 
 
 def test_status_mapping():
@@ -206,7 +208,7 @@ def test_microvista_validation_rules():
 def test_card_payment_and_out_of_scope_flags():
 	must_fail(invoice([item(1, 10, 10)]), [STANDARD], payment_means="54")
 	must_fail(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [{"category": "O", "rate": 0}])
-	assert build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
+	assert build(invoice([item(1, 10, 10)], custom_frequency_billing_code_list="MTH", custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
 
 
 def test_trn_tin_format_and_invoice_period():
@@ -224,7 +226,10 @@ def test_trn_tin_format_and_invoice_period():
 	riyadh = _dict(address_line1="King Fahd Rd", city="Riyadh", country="Saudi Arabia", state="Riyadh")
 	assert build_payload(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXXXX1 : Export transaction"),
 		COMPANY, saudi, ADDRESS, riyadh, [{"category": "Z", "rate": 0}], "1000001666", shipping_address=riyadh)
-	summary = build(invoice([item(1, 10, 10)], from_date="2026-11-01", to_date="2026-11-30",
+	must_fail(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
+	no_freq = build(invoice([item(1, 10, 10)]), [STANDARD])["invoice"]
+	assert no_freq["frequencyOfBilling"] == "" and no_freq["invoicingPeriodStartDate"] is None  # no period without a frequency
+	summary = build(invoice([item(1, 10, 10)], from_date="2026-11-01", to_date="2026-11-30", custom_frequency_billing_code_list="MTH",
 		custom_invoice_transaction_type_code="XXX1XXX : Summary tax invoice"), [STANDARD])
 	assert (summary["invoice"]["invoicingPeriodStartDate"], summary["invoice"]["invoicingPeriodEndDate"]) == ("2026-11-01", "2026-11-30")
 
