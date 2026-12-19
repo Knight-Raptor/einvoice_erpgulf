@@ -1,8 +1,8 @@
 // Microvista-only buttons (Sales Invoice, E-Invoice Provider Settings).
 // Shown only when the company's provider / the settings row is Microvista.
-const MICROVISTA = "Microvista Technologies LLC";
-const MV_API = "einvoice_erpgulf.countries.ae.providers.microvista.api.";
-const MV_GROUP = __("Microvista");
+var MICROVISTA = "Microvista Technologies LLC";
+var MV_API = "einvoice_erpgulf.countries.ae.providers.microvista.api.";
+var MV_GROUP = __("Microvista");
 
 function mv_call(method, args, freeze_message) {
 	return frappe.call({ method: MV_API + method, args, freeze: true, freeze_message });
@@ -39,9 +39,9 @@ frappe.ui.form.on("Sales Invoice", {
 				title: __("Microvista Errors"),
 				wide: true,
 				message: mv_table(errors, [
-					{ label: __("Rule"), value: (e) => e.errorId },
-					{ label: __("Level"), value: (e) => e.errorLevel },
-					{ label: __("Message"), value: (e) => e.errorText },
+					{ label: __("What it means"), value: (e) => e.meaning || e.errorText },
+					{ label: __("What to do"), value: (e) => e.todo || __("Check the invoice data against the message.") },
+					{ label: __("Microvista's message"), value: (e) => `${e.errorId || ""} ${e.errorText || ""}` },
 				]),
 			});
 		}, MV_GROUP);
@@ -86,6 +86,11 @@ frappe.ui.form.on("E-Invoice Provider Settings", {
 
 		frm.add_custom_button(__("API Log"), () => {
 			frappe.set_route("List", "E-Invoice API Log", { provider_settings: frm.doc.name });
+		}, MV_GROUP);
+
+		frm.add_custom_button(__("Check my data"), () => {
+			frappe.route_options = { company: frm.doc.company };
+			frappe.set_route("e-invoice-readiness");
 		}, MV_GROUP);
 
 		frm.add_custom_button(__("Fetch Incoming Invoices"), async () => {

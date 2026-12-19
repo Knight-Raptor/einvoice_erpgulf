@@ -1,7 +1,7 @@
 {
  "app": "einvoice_erpgulf",
  "charts": [],
- "content": "[{\"id\": \"einv000001\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Failed / Rejected\", \"col\": 3}}, {\"id\": \"einv000002\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Awaiting FTA Status\", \"col\": 3}}, {\"id\": \"einv000003\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Not Submitted\", \"col\": 3}}, {\"id\": \"einv000004\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Reported This Month\", \"col\": 3}}, {\"id\": \"einv000005\", \"type\": \"spacer\", \"data\": {\"col\": 12}}, {\"id\": \"einv000006\", \"type\": \"header\", \"data\": {\"text\": \"<span class=\\\"h4\\\"><b>Shortcuts</b></span>\", \"col\": 12}}, {\"id\": \"einv000007\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Provider Settings\", \"col\": 3}}, {\"id\": \"einv000008\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Dashboard\", \"col\": 3}}, {\"id\": \"einv000009\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Failed Sales Invoices\", \"col\": 3}}, {\"id\": \"einv000010\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Incoming Invoices\", \"col\": 3}}, {\"id\": \"einv000011\", \"type\": \"spacer\", \"data\": {\"col\": 12}}, {\"id\": \"einv000012\", \"type\": \"header\", \"data\": {\"text\": \"<span class=\\\"h4\\\"><b>Reports and Masters</b></span>\", \"col\": 12}}, {\"id\": \"einv000013\", \"type\": \"card\", \"data\": {\"card_name\": \"Invoices\", \"col\": 3}}, {\"id\": \"einv000014\", \"type\": \"card\", \"data\": {\"card_name\": \"Reports\", \"col\": 3}}, {\"id\": \"einv000015\", \"type\": \"card\", \"data\": {\"card_name\": \"Logs\", \"col\": 3}}, {\"id\": \"einv000016\", \"type\": \"card\", \"data\": {\"card_name\": \"Setup & Masters\", \"col\": 3}}]",
+ "content": "[{\"id\": \"einv000001\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Failed / Rejected\", \"col\": 3}}, {\"id\": \"einv000002\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Awaiting FTA Status\", \"col\": 3}}, {\"id\": \"einv000003\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Not Submitted\", \"col\": 3}}, {\"id\": \"einv000004\", \"type\": \"number_card\", \"data\": {\"number_card_name\": \"Reported This Month\", \"col\": 3}}, {\"id\": \"einv000005\", \"type\": \"spacer\", \"data\": {\"col\": 12}}, {\"id\": \"einv000006\", \"type\": \"header\", \"data\": {\"text\": \"<span class=\\\"h4\\\"><b>Shortcuts</b></span>\", \"col\": 12}}, {\"id\": \"einv000007\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Provider Settings\", \"col\": 3}}, {\"id\": \"einv000008\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Dashboard\", \"col\": 3}}, {\"id\": \"einv000009\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Failed Sales Invoices\", \"col\": 3}}, {\"id\": \"einv000010\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Incoming Invoices\", \"col\": 3}}, {\"id\": \"einvReadiness01\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Readiness Check\", \"col\": 3}}, {\"id\": \"einv000011\", \"type\": \"spacer\", \"data\": {\"col\": 12}}, {\"id\": \"einv000012\", \"type\": \"header\", \"data\": {\"text\": \"<span class=\\\"h4\\\"><b>Reports and Masters</b></span>\", \"col\": 12}}, {\"id\": \"einv000013\", \"type\": \"card\", \"data\": {\"card_name\": \"Invoices\", \"col\": 3}}, {\"id\": \"einv000014\", \"type\": \"card\", \"data\": {\"card_name\": \"Reports\", \"col\": 3}}, {\"id\": \"einv000015\", \"type\": \"card\", \"data\": {\"card_name\": \"Logs\", \"col\": 3}}, {\"id\": \"einv000016\", \"type\": \"card\", \"data\": {\"card_name\": \"Setup & Masters\", \"col\": 3}}]",
  "creation": "2026-04-12 18:09:21.611339",
  "custom_blocks": [],
  "docstatus": 0,
@@ -126,10 +126,20 @@
    "hidden": 0,
    "is_query_report": 0,
    "label": "Setup & Masters",
-   "link_count": 7,
+   "link_count": 8,
    "link_type": "DocType",
    "onboard": 0,
    "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "E-Invoice Readiness",
+   "link_count": 0,
+   "link_to": "e-invoice-readiness",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
   },
   {
    "hidden": 0,
@@ -261,6 +271,12 @@
    "label": "Incoming Invoices",
    "link_to": "E-Invoice Incoming Invoice",
    "type": "DocType"
+  },
+  {
+   "color": "Orange",
+   "label": "Readiness Check",
+   "link_to": "e-invoice-readiness",
+   "type": "Page"
   }
  ],
  "title": "E-Invoice",

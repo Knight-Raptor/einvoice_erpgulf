@@ -174,6 +174,8 @@ class MicrovistaAdapter(BaseAdapter):
 			existing = self.find_invoice_id(doc.name, doc.posting_date)
 			if existing:
 				body = {"success": True, "statusCode": 1, "message": _("Already held by Microvista"), "data": existing}
+		if body.get("statusCode") != 1:
+			show_refusal(problems(body))
 		return status_code, body
 
 	def parse_submit_response(self, status_code, response_data):
@@ -376,8 +378,15 @@ def notify_rejected(doc, errors):
 	created / last changed the invoice, the first time Microvista rejects it."""
 	from frappe.desk.doctype.notification_log.notification_log import make_notification_logs
 
-	texts = [(e.get("errorText") or e.get("ErrorText") or "") for e in errors if isinstance(e, dict)]
-	reasons = "".join(f"<li>{frappe.utils.escape_html(t)}</li>" for t in texts[:5] if t)
+	from einvoice_erpgulf.countries.ae.providers.microvista.readiness import explain
+
+	reasons = ""
+	for e in errors[:5]:
+		if not isinstance(e, dict):
+			continue
+		text = e.get("errorText") or e.get("ErrorText") or ""
+		meaning, todo = explain(f'{e.get("errorId", "")} {text}')
+		reasons += f"<li>{frappe.utils.escape_html(meaning or text)}" + (f" {frappe.utils.escape_html(todo)}" if todo else "") + "</li>"
 	try:
 		make_notification_logs({
 			"type": "Alert",
@@ -389,6 +398,22 @@ def notify_rejected(doc, errors):
 		}, list({doc.owner, doc.modified_by} - {None, "Guest"}))
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "Microvista Rejection Notification Failed")
+
+
+def show_refusal(messages):
+	"""Popup in plain words when Microvista refuses an invoice on sending."""
+	from einvoice_erpgulf.countries.ae.providers.microvista.readiness import explain
+
+	rows = []
+	for message in messages:
+		if message.lower() in ("validation failed", ""):
+			continue
+		meaning, todo = explain(message)
+		rows.append(f"<li><b>{frappe.utils.escape_html(meaning or message)}</b>"
+			+ (f"<br>{frappe.utils.escape_html(todo)}" if todo else "")
+			+ (f"<br><small class='text-muted'>{frappe.utils.escape_html(message)}</small>" if meaning else "") + "</li>")
+	if rows:
+		frappe.msgprint("<ul>" + "".join(rows) + "</ul>", title=_("Microvista did not accept this invoice"), indicator="red")
 
 
 def save_incoming(data, invoice_id=None):

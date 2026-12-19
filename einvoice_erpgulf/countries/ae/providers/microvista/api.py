@@ -57,8 +57,13 @@ def validate_before_submit(doc, method=None):
 @frappe.whitelist(methods=["POST"])
 def invoice_errors(doctype: str, invoice_name: str):
 	"""Microvista Errors button: the PINT-AE rules the invoice broke."""
+	from einvoice_erpgulf.countries.ae.providers.microvista.readiness import explain
+
 	doc = load_invoice(doctype, invoice_name, "read")
-	return _adapter_for_invoice(doc).get_invoice_errors(doc)
+	errors = _adapter_for_invoice(doc).get_invoice_errors(doc)
+	for e in errors:
+		e["meaning"], e["todo"] = explain(f'{e.get("errorId", "")} {e.get("errorText", "")}')
+	return errors
 
 
 @frappe.whitelist(methods=["POST"])

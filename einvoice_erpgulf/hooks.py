@@ -112,6 +112,7 @@ doctype_js = {
         "public/js/tooltip.js",
         "public/js/badge_sales.js",
         "public/js/microvista.js",
+        "public/js/einvoice_readiness_forms.js",
     ],
     "Purchase Invoice": [
         "public/js/einvoice_common.js",
@@ -122,7 +123,15 @@ doctype_js = {
     "E-Invoice Provider Settings": [
         "public/js/e_invoice_provider_settings.js",
         "public/js/microvista.js",
+        "public/js/einvoice_readiness_forms.js",
     ],
+    "Customer": "public/js/einvoice_readiness_forms.js",
+    "Address": "public/js/einvoice_readiness_forms.js",
+    "Item": "public/js/einvoice_readiness_forms.js",
+    "Company": "public/js/einvoice_readiness_forms.js",
+    "Item Tax Template": "public/js/einvoice_readiness_forms.js",
+    "Mode of Payment": "public/js/einvoice_readiness_forms.js",
+    "Bank Account": "public/js/einvoice_readiness_forms.js",
     "Supplier": "public/js/marmin_party.js",
 }
 doctype_list_js = {
