@@ -171,9 +171,13 @@ class MicrovistaAdapter(BaseAdapter):
 		status_code, body = self._call("generate-invoice", payload, ref=doc)
 
 		if body.get("statusCode") == 3 and any(DUPLICATE_MESSAGE in p.lower() for p in problems(body)):
-			existing = self.find_invoice_id(doc.name, doc.posting_date)
+			# The list can miss it for a moment (seen on the sandbox); the ID already on the invoice is enough.
+			existing = self.find_invoice_id(doc.name, doc.posting_date) or real_document_id(doc.get("custom_document_id"))
 			if existing:
-				body = {"success": True, "statusCode": 1, "message": _("Already held by Microvista"), "data": existing}
+				# Keep the status Microvista already has (a reported invoice must not go back to pending).
+				_s, status_body = self._call("get-invoice-status", params={"invoiceId": existing}, ref=doc)
+				body = {"success": True, "statusCode": 1, "message": _("Already held by Microvista"), "data": existing,
+					"_reporting_status": status_from_body(status_body)}
 		if body.get("statusCode") != 1:
 			show_refusal(problems(body))
 		return status_code, body
@@ -189,7 +193,7 @@ class MicrovistaAdapter(BaseAdapter):
 		refused = not success and ("statusCode" in body or not (200 <= (status_code or 0) < 300))
 		return {
 			"document_id": invoice_id if success else None,
-			"reporting_status": "failed" if refused else None,
+			"reporting_status": body.get("_reporting_status") if success else ("failed" if refused else None),
 			"exchange_status": None,
 			"success": success,
 		}
