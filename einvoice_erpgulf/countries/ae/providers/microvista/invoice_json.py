@@ -554,15 +554,15 @@ def _payment_means(doc):
 
 
 def _classification_from_item_master(doc):
-	"""Item type / HS / SAC from the Item master, the source of truth. The invoice
-	row's copy can be stale: its Select has no blank option, so a row created by
-	code starts as "G - Goods" and fetch_if_empty never overwrites it."""
+	"""Item type / HS / SAC from the Item master, the source of truth, blanks included.
+	The invoice row's copy can't be trusted: its Select has no blank option, so a new
+	row shows "G - Goods" even for an item with no type, which would then demand an
+	HS code the item never had. Microvista treats the item type as optional."""
 	fields = ("custom_item_type_codes", "custom_hs_code_", "custom_sac_code")
 	for row in doc.items:
 		master = frappe.db.get_value("Item", row.item_code, fields, as_dict=True) or {}
 		for field in fields:
-			if master.get(field):
-				row.set(field, master[field])
+			row.set(field, master.get(field) or "")
 
 
 def _company_bank(company):
