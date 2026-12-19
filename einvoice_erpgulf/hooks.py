@@ -119,6 +119,8 @@ doctype_js = {
         "public/js/purchase.js",
         "public/js/tooltip_pos.js",
         "public/js/badges_purchase.js",
+        "public/js/microvista.js",
+        "public/js/einvoice_readiness_forms.js",
     ],
     "E-Invoice Provider Settings": [
         "public/js/e_invoice_provider_settings.js",
@@ -160,7 +162,10 @@ doc_events = {
     },
     "Purchase Invoice": {
         "on_submit": "einvoice_erpgulf.core.send_purchase.generate_and_send_einvoice",
-        "before_submit": "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
+        "before_submit": [
+            "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
+            "einvoice_erpgulf.countries.ae.providers.microvista.api.validate_before_submit",
+        ],
         "before_cancel": "einvoice_erpgulf.core.validation.block_cancel_if_reported",
     },
 }

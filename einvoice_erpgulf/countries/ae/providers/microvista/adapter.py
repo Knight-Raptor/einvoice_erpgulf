@@ -13,7 +13,8 @@ wahni-green/uae_compliance project, Oct 2026), where it differs from the doc:
 - a reused invoice number answers statusCode 3 "... already exists", including
   when our first attempt reached Microvista but its answer did not reach us;
 - PINT-AE rule failures arrive later, as a failed status plus get-invoice-errors;
-- self-billing (389 / 261) is stored as a standard invoice, so it is refused here;
+- self-billing (389 / 261) works when the supplier is the seller (it must be in Microvista's
+  supplier master) and the company the buyer, typed "Buyer and supplier" (tested Dec 2026);
 - there is no XML / PDF download and no accept / dispute for received invoices.
 """
 
@@ -41,6 +42,11 @@ WEBHOOK_HEADER = "X-ERPNext-Webhook-Key"
 DUPLICATE_MESSAGE = "already exists"
 NOT_SUBMITTED = "Not Submitted"  # default of the Document ID / E-Invoice Status fields
 C2_ERROR_CODE = 3  # failed at Microvista before submission: the only state delete-invoice accepts
+
+# Received invoice types: credit notes become purchase returns; a self-billed one was
+# written by our customer for us, so it is a sale, not a purchase.
+INCOMING_CREDIT_NOTES = ("381", "81", "261")
+INCOMING_SELF_BILLED = ("389", "261")
 
 # invoicestatuscode -> custom_reporting_status
 FAILED_CODES = (3, 4, 5, 6)
@@ -157,16 +163,14 @@ class MicrovistaAdapter(BaseAdapter):
 	# ---------------------------------------------------------------- sending
 	def submit_invoice(self, doctype, doc, json_data=None):
 		if doctype == "Purchase Invoice":
+			# A normal supplier bill is e-invoiced by the supplier; only self-billing is sent by us.
 			if not doc.get("custom_submit_to_authority"):
-				return 200, {"success": False, "message": _("Not sent: Submit to Authority is not ticked on this Purchase Invoice.")}
-			frappe.throw(
-				_("Microvista does not support self-billing (types 389 / 261): its API stores them as standard invoices. Ask the supplier to issue the e-invoice."),
-				title=_("Self-billing not supported"),
-			)
-		if frappe.db.get_value("Customer", doc.customer, "custom_is_b2c_customer"):
+				return 200, {"success": False, "message": _("Not sent: Submit to Authority (self-billing) is not ticked on this Purchase Invoice.")}
+			payload = invoice_json.purchase_payload(doc, self._tin())
+		elif frappe.db.get_value("Customer", doc.customer, "custom_is_b2c_customer"):
 			return 200, {"success": False, "message": _("Not sent: B2C (individual) customers are out of scope for UAE e-invoicing.")}
-
-		payload = invoice_json.sales_payload(doc, self._tin())
+		else:
+			payload = invoice_json.sales_payload(doc, self._tin())
 		self.save_outgoing_payload(doc, payload)
 		status_code, body = self._call("generate-invoice", payload, ref=doc)
 
@@ -361,17 +365,19 @@ class MicrovistaAdapter(BaseAdapter):
 		for number in dict.fromkeys(r.get("invoiceNumber") for r in rows if r.get("invoiceNumber")):
 			found["checked"] += 1
 			invoice_id = pick_invoice_id(rows, number)
-			current = frappe.db.get_value("Sales Invoice", number, ["custom_document_id", "company"], as_dict=True)
+			# Sales invoices, or self-billed Purchase Invoices
+			doctype = next((dt for dt in ("Sales Invoice", "Purchase Invoice") if frappe.db.exists(dt, number)), None)
+			current = frappe.db.get_value(doctype, number, ["custom_document_id", "company"], as_dict=True) if doctype else None
 			if not current or current.company != self.settings.company:
 				found["missing_in_erpnext"].append(number)
 				continue
 			# Only fill a missing ID: an ID already on the invoice is from a newer (re)send.
 			if not real_document_id(current.custom_document_id):
-				frappe.db.set_value("Sales Invoice", number, {"custom_document_id": invoice_id, "custom_einvoice_status": "Success"})
+				frappe.db.set_value(doctype, number, {"custom_document_id": invoice_id, "custom_einvoice_status": "Success"})
 				found["linked"].append(number)
 				frappe.enqueue(
 					"einvoice_erpgulf.core.status_sync.refresh_invoice_status",
-					doctype="Sales Invoice", invoice_name=number, enqueue_after_commit=True,
+					doctype=doctype, invoice_name=number, enqueue_after_commit=True,
 				)
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return found
@@ -559,7 +565,14 @@ def parse_incoming(data, payment_lookup=None):
 	def day(value):
 		return str(value)[:10] if value else None
 
+	type_code = str(invoice.get("InvoiceTypeCode") or "").strip()
+	preceding = [p for p in invoice.get("PrecedingInvoices") or [] if isinstance(p, dict)]
 	return {
+		"type_code": type_code,
+		"is_return": type_code in INCOMING_CREDIT_NOTES,
+		"self_billed": type_code in INCOMING_SELF_BILLED,
+		"preceding_invoice": (preceding[0].get("PrecedingInvoiceReference") if preceding else None) or None,
+		"credit_note_reason": invoice.get("CreditNoteReasonCode") or None,
 		"supplier_name": seller.get("Name") or seller.get("SupplierTradingName"),
 		"vat_number": seller.get("VATIdentifier"),
 		"posting_date": day(invoice.get("InvoiceIssueDate")),

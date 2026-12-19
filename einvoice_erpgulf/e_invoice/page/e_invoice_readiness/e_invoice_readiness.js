@@ -14,6 +14,7 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 	const page = frappe.ui.make_app_page({ parent: wrapper, title: __("E-Invoice Readiness"), single_column: true });
 	const body = $('<div class="einvoice-readiness" style="padding: 10px 0 40px"></div>').appendTo(page.main);
 	let last = null;
+	let test_documents = [];
 
 	const company = page.add_field({
 		fieldname: "company", label: __("Company"), fieldtype: "Link", options: "Company",
@@ -64,7 +65,7 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 			<div class="text-muted small" style="margin-top:4px">${__("Checked: the company, {0} customers with all their addresses, {1} suppliers, {2} sales items, tax templates, payment modes and {3} draft invoices.", [c.customers, c.suppliers, c.items, c.drafts])}</div>
 			${pct === null ? "" : `<div class="progress" style="height:8px;margin-top:10px"><div class="progress-bar ${pct === 100 ? "bg-success" : "bg-warning"}" style="width:${pct}%"></div></div>`}
 		</div>`;
-		html += setup_html(data.checklist || []) + test_html() + `<h4 style="margin:24px 0 4px">${__("Part 3: Data problems")}</h4>
+		html += setup_html(data.checklist || []) + test_html(data.test_documents || []) + coverage_html(data.coverage || []) + `<h4 style="margin:24px 0 4px">${__("Part 3: Data problems")}</h4>
 			<div class="text-muted small" style="margin-bottom:10px">${__("Customers, suppliers, items and invoices that need fixing. Use the filter and search above.")}</div>`;
 		const mode = show.get_value(), needle = (search.get_value() || "").toLowerCase();
 		const visible = (i) => (mode === __("Must fix only") ? i.severity === "error" : mode === __("Recommended only") ? i.severity === "warning" : true)
@@ -139,34 +140,57 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 		return html + "</div>";
 	}
 
-	function test_html() {
+	function test_html(documents) {
+		test_documents = documents;
 		return `<h4 style="margin:24px 0 4px">${__("Part 2: Test my setup")}</h4>
-			<div class="text-muted small" style="margin-bottom:10px">${__("Builds a sample invoice in memory with Microvista's rules. Nothing is saved or sent.")}</div>
+			<div class="text-muted small" style="margin-bottom:10px">${__("Builds a sample document in memory with Microvista's rules. Nothing is saved or sent.")}</div>
 			<div class="frappe-card einv-test" style="padding:14px 16px;margin-bottom:12px">
-				<div class="row"><div class="col-sm-4 einv-customer"></div><div class="col-sm-4 einv-item"></div>
-				<div class="col-sm-2 einv-rate"></div><div class="col-sm-2" style="padding-top:26px"><button class="btn btn-sm btn-primary einv-run">${__("Run test")}</button></div></div>
+				<div class="row"><div class="col-sm-3 einv-document"></div><div class="col-sm-3 einv-customer"></div><div class="col-sm-3 einv-supplier" style="display:none"></div>
+				<div class="col-sm-3 einv-item"></div><div class="col-sm-1 einv-rate"></div>
+				<div class="col-sm-2" style="padding-top:26px"><button class="btn btn-sm btn-primary einv-run">${__("Run test")}</button></div></div>
 				<div class="einv-result" style="margin-top:8px"></div></div>`;
+	}
+
+	function coverage_html(rows) {
+		const esc = frappe.utils.escape_html;
+		const pill = { sent: ["green", __("Sent")], received: ["blue", __("Received")], not_sent: ["gray", __("Not sent")] };
+		return `<details style="margin:16px 0 0"><summary><b>${__("Which documents go to Microvista?")}</b></summary>
+			<table class="table table-sm" style="margin-top:8px"><thead><tr><th>${__("Document")}</th><th>${__("Type")}</th><th>${__("In ERPNext")}</th><th>${__("How")}</th><th></th></tr></thead>
+			<tbody>${rows.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.code)}</td><td>${esc(r.erpnext)}</td><td class="text-muted">${esc(r.how)}</td>
+				<td><span class="indicator-pill ${pill[r.status][0]}">${pill[r.status][1]}</span></td></tr>`).join("")}</tbody></table></details>`;
 	}
 
 	function bind_test() {
 		const $t = body.find(".einv-test");
 		const make = (cls, df) => frappe.ui.form.make_control({ parent: $t.find(cls), df, render_input: true });
+		const doc_type = make(".einv-document", { fieldtype: "Select", label: __("Document"), fieldname: "document",
+			options: test_documents.map(([value, label]) => ({ value, label })) });
+		doc_type.set_value("380");
 		const customer = make(".einv-customer", { fieldtype: "Link", options: "Customer", label: __("Customer"), fieldname: "customer" });
+		const supplier = make(".einv-supplier", { fieldtype: "Link", options: "Supplier", label: __("Supplier"), fieldname: "supplier" });
+		const self_billed = () => ["389", "261"].includes(doc_type.get_value());
+		doc_type.$input.on("change", () => {
+			$t.find(".einv-customer").toggle(!self_billed());
+			$t.find(".einv-supplier").toggle(self_billed());
+		});
 		const item = make(".einv-item", { fieldtype: "Link", options: "Item", label: __("Item"), fieldname: "item" });
 		const rate = make(".einv-rate", { fieldtype: "Currency", label: __("Rate"), fieldname: "rate", default: 100 });
 		rate.set_value(100);
 		$t.find(".einv-run").on("click", () => {
-			if (!customer.get_value() || !item.get_value()) return frappe.msgprint(__("Pick a customer and an item."));
-			frappe.call({ method: READINESS_API + "test_setup", args: { company: company.get_value(), customer: customer.get_value(),
-				item: item.get_value(), rate: rate.get_value() }, freeze: true, freeze_message: __("Building a sample invoice...") }).then((r) => {
+			const party = self_billed() ? supplier : customer;
+			if (!party.get_value() || !item.get_value()) return frappe.msgprint(self_billed() ? __("Pick a supplier and an item.") : __("Pick a customer and an item."));
+			frappe.call({ method: READINESS_API + "test_setup", args: { company: company.get_value(), document: doc_type.get_value(),
+				customer: self_billed() ? null : customer.get_value(), supplier: self_billed() ? supplier.get_value() : null,
+				item: item.get_value(), rate: rate.get_value() }, freeze: true, freeze_message: __("Building a sample document...") }).then((r) => {
 				const res = r.message, esc = frappe.utils.escape_html;
 				if (res.ok) {
 					const s = res.summary;
-					$t.find(".einv-result").html(`<div class="alert alert-success" style="margin:0">✅ ${__("This invoice passes Microvista's rules.")}<br>
-						<span class="small">${__("Type {0} · seller {1} (TRN {2}) · buyer {3} (endpoint {4}) · net {5}, VAT {6}, total {7}", [s.type, esc(s.seller), s.seller_trn || "-", esc(s.buyer), s.buyer_endpoint, s.net, s.vat, s.total])}</span>
+					$t.find(".einv-result").html(`<div class="alert alert-success" style="margin:0">✅ ${__("This {0} passes Microvista's rules.", [esc(s.document.toLowerCase())])}<br>
+						<span class="small">${__("Type {0} · seller {1} (TRN {2}) · buyer {3} (endpoint {4}) · net {5}, VAT {6}, total {7}", [s.type, esc(s.seller), s.seller_trn || "-", esc(s.buyer), s.buyer_endpoint, s.net, s.vat, s.total])}
+						${s.preceding ? " · " + __("refers to {0}", [esc(s.preceding)]) : ""}${res.note ? `<br>${esc(res.note)}` : ""}</span>
 						<details style="margin-top:6px"><summary class="small">${__("Show the payload")}</summary><pre style="max-height:300px;overflow:auto;font-size:11px">${esc(JSON.stringify(res.payload, null, 2))}</pre></details></div>`);
 				} else {
-					$t.find(".einv-result").html(`<div class="alert alert-danger" style="margin:0">❌ ${__("This invoice would be stopped:")}<ul style="margin:4px 0 0">${res.issues.map((i, k) =>
+					$t.find(".einv-result").html(`<div class="alert alert-danger" style="margin:0">❌ ${__("This document would be stopped:")}${res.note ? ` <span class="small">${esc(res.note)}</span>` : ""}<ul style="margin:4px 0 0">${res.issues.map((i, k) =>
 						`<li>${esc(i.problem)}${i.doctype ? ` <a href="#" data-einvoice-fix='${esc(JSON.stringify({ doctype: i.doctype, name: i.name, field: i.field }))}'>${__("Fix")} &rarr;</a>` : ""}</li>`).join("")}</ul></div>`);
 				}
 			});

@@ -34,7 +34,22 @@ switches the Sandbox row off.
 Production onboarding (after the TIN is onboarded with Microvista on EmaraTax): **Microvista → Register TIN**,
 then **Microvista → Generate API Keys** (the new keys are saved on the row; the previous ones stop working at once).
 
-## 3. Daily flow
+## 3. Documents
+
+| Document | Type | In ERPNext |
+|---|---|---|
+| Tax invoice | 380 | Sales Invoice |
+| Credit note | 381 | Sales Invoice return (Return Against + Credit Note Reason Code) |
+| Out-of-scope invoice / credit note | 480 / 81 | Picked automatically when every line is O or E |
+| Debit note | 380 | Sales Invoice with *Is Rate Adjustment Entry (Debit Note)* and Return Against. Microvista has no debit note type, so it goes as a tax invoice that refers to the original |
+| Self-billed invoice / credit note | 389 / 261 | Purchase Invoice (or its return) with **Submit to Authority** ticked. The supplier is the seller and must be in Microvista's supplier master; the company is the buyer ("Buyer and supplier"). The supplier needs TRN, trade licence and an address with emirate |
+| Supplier invoice / credit note (received) | 380, 480 / 381, 81 | Draft Purchase Invoice / draft Purchase return, against the supplier's original invoice (matched on Supplier Invoice No) when found |
+
+A Purchase Invoice without Submit to Authority is a normal supplier bill: nothing is checked or sent.
+All of these were reported on Microvista's sandbox in December 2026. The readiness page lists them under
+*Which documents go to Microvista?* and can test each one (Part 2).
+
+## 4. Daily flow
 - **Submit** a Sales Invoice: Microvista's rules are checked first; anything missing blocks the submit with one list.
   On submit the invoice is sent; the JSON sent is attached to the invoice.
 - **Status**: webhook (instant) or every 5 minutes; *reported* once delivered to the buyer and the FTA.
@@ -48,30 +63,32 @@ then **Microvista → Generate API Keys** (the new keys are saved on the row; th
 - **Daily check** (02:30): Microvista's list of yesterday and today against ERPNext; missing IDs are restored,
   anything else goes to the Error Log ("Microvista Reconciliation").
 
-## 4. Fixing data without technical help
+## 5. Fixing data without technical help
 - **E-Invoice Readiness** has three parts. **Part 1, Setup**: a checklist of everything Microvista needs before
   the first invoice (company, connection with a *Test now* button, VAT setup, payments, customers and items ready,
   scheduler, webhook, email, e-invoicing switch), ticked or not, each with a Fix link. Works on a site with no
-  invoices. **Part 2, Test my setup**: pick a customer and an item; a sample invoice is built in memory with all
-  of Microvista's rules (nothing saved or sent) and shows the payload or what is missing. **Part 3, Data problems**:
+  invoices. **Part 2, Test my setup**: pick a document (tax invoice, zero rated, export, reverse charge, out of
+  scope, exempt, credit note, out-of-scope credit note, debit note, self-billed invoice or credit note), a customer
+  or supplier and an item; a sample is built in memory with all of Microvista's rules (nothing saved or sent) and
+  shows the payload or what is missing. **Part 3, Data problems**:
 - The data problems part (E-Invoice workspace, or *Microvista → Check my data* on the settings row): every
   problem in plain words, grouped by Company setup, Customers, Items, Tax and payments, and Invoices. **Fix →**
   opens the record on the exact field (highlighted); **Fix automatically** applies the safe fixes (emirate
   from the city, extra spaces, "UAE" as country), each noted as a comment on the record.
-- **Notes on the forms**: Customer, Address, Item, Company and draft Sales Invoice show what is needed for
+- **Notes on the forms**: Customer, Address, Item, Company, Supplier, draft Sales Invoice and draft self-billed Purchase Invoice show what is needed for
   e-invoicing, with links; a clean draft invoice says "Ready for e-invoicing".
 - **Submit popup** lists every problem with a Fix link. **Microvista's refusals and rejections** are shown
   in plain words with what to do (also in Microvista → Errors and in the rejection alert).
 
-## 5. API Log
+## 6. API Log
 Every call to Microvista is recorded in **E-Invoice API Log**: endpoint, invoice, user, HTTP code, Microvista
 statusCode, duration, request and response with secrets hidden. Open it from **Microvista → API Log** on an
 invoice or on the settings row. Rows older than 90 days are cleared automatically (change it in **Log Settings**).
 
-## 6. Not supported by Microvista's API
-Self-billing (Purchase Invoice 389 / 261), XML / PDF download, accepting or disputing a received invoice.
+## 7. Not supported by Microvista's API
+XML / PDF download, accepting or disputing a received invoice.
 
-## 7. Tests
+## 8. Tests
 ```bash
 env/bin/python apps/einvoice_erpgulf/einvoice_erpgulf/countries/ae/providers/microvista/test_microvista.py
 ```

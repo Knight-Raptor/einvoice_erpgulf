@@ -43,6 +43,8 @@ def validate_accredited_service_provider(doc, method=None):
 
     if not company_doc.custom_einvoice_enabled:
         return
+    if doc.doctype == "Purchase Invoice" and not doc.get("custom_submit_to_authority"):
+        return  # a normal supplier bill: the supplier e-invoices it, nothing is sent from here
 
     provider = company_doc.custom_einvoice_provider
     if not provider:

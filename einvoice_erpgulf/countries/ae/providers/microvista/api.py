@@ -40,17 +40,21 @@ def _adapter_for_settings(provider_settings, ptype):
 
 # ---------------------------------------------------------------- before submit
 def validate_before_submit(doc, method=None):
-	"""Sales Invoice before_submit: build the Microvista payload as a dry run so
+	"""Sales Invoice / self-billed Purchase Invoice before_submit: build the Microvista payload as a dry run so
 	an invoice Microvista would refuse cannot be submitted in ERPNext at all.
 	Also refreshes the rows' item type / HS / SAC from the Item master."""
 	company = frappe.db.get_value("Company", doc.company, ["custom_einvoice_enabled", "custom_einvoice_provider"], as_dict=True)
 	if not company or not company.custom_einvoice_enabled or company.custom_einvoice_provider != PROVIDER:
 		return
+	from einvoice_erpgulf.countries.ae.providers.microvista import invoice_json
+
+	if doc.doctype == "Purchase Invoice":
+		if doc.get("custom_submit_to_authority"):  # self-billing
+			invoice_json.purchase_payload(doc, _adapter_for_invoice(doc)._tin())
+		return
 	if frappe.db.get_value("Customer", doc.customer, "custom_is_b2c_customer"):
 		return
-	from einvoice_erpgulf.countries.ae.providers.microvista.invoice_json import sales_payload
-
-	sales_payload(doc, _adapter_for_invoice(doc)._tin())
+	invoice_json.sales_payload(doc, _adapter_for_invoice(doc)._tin())
 
 
 # ---------------------------------------------------------------- invoice buttons

@@ -55,6 +55,8 @@ def generate_and_send_einvoice(doc, method=None):
         return
     if not frappe.db.get_value("Company", doc.company, "custom_einvoice_enabled"):
         return  # e-invoicing is switched off for this company
+    if not doc.get("custom_submit_to_authority"):
+        return  # only self-billed invoices are sent; a normal supplier bill is e-invoiced by the supplier
 
     try:
         settings = get_active_provider_settings(doc.company)

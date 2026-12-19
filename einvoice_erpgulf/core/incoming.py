@@ -114,6 +114,10 @@ def create_purchase_invoice_from_fta(docname: str, company: str | None = None):
             frappe.throw(_("Set a default Company for your user before importing incoming invoices."))
         parsed = _parse_with_adapter(company, invoice_json)
 
+        if parsed.get("self_billed"):
+            frappe.throw(_("This is a self-billed document (type {0}) that your customer issued for you: it is a sale, "
+                "not a purchase. Record it as a Sales Invoice instead.").format(parsed.get("type_code")))
+
         supplier_name = parsed.get("supplier_name")
         vat_number = parsed.get("vat_number")
 
@@ -155,6 +159,15 @@ def create_purchase_invoice_from_fta(docname: str, company: str | None = None):
         pi.posting_date = parsed.get("posting_date")
         pi.due_date = parsed.get("due_date")
         pi.currency = parsed.get("currency") or "AED"
+        # The supplier's own invoice number, also what its credit notes point back to.
+        pi.bill_no = parsed.get("document_id")
+        pi.bill_date = parsed.get("posting_date")
+        if parsed.get("is_return"):
+            # Supplier credit note -> purchase return (debit note), against the original when we have it.
+            pi.is_return = 1
+            if parsed.get("preceding_invoice"):
+                pi.return_against = frappe.db.get_value("Purchase Invoice", {
+                    "supplier": supplier, "bill_no": parsed["preceding_invoice"], "docstatus": 1, "is_return": 0})
         # update_stock removed — avoids stock account/warehouse mismatch error
 
         # Set document identifier if custom field exists
@@ -210,10 +223,10 @@ def create_purchase_invoice_from_fta(docname: str, company: str | None = None):
                 "item_code": item_code,
                 "item_name": line.get("name"),
                 "description": line.get("description"),
-                "qty": line.get("qty") or 1,
+                "qty": -(line.get("qty") or 1) if pi.is_return else (line.get("qty") or 1),
                 "uom": line.get("uom") or "Nos",
                 "rate": line.get("rate") or 0,
-                "amount": line.get("amount") or 0,
+                "amount": -(line.get("amount") or 0) if pi.is_return else (line.get("amount") or 0),
                 "expense_account": expense_account,
             })
 
@@ -275,7 +288,10 @@ def create_purchase_invoice_from_fta(docname: str, company: str | None = None):
 
         return {
             "purchase_invoice": pi.name,
-            "message": f"Purchase Invoice {pi.name} created successfully as Draft"
+            "message": (f"Purchase Return {pi.name} (supplier credit note) created as Draft"
+                + ("" if pi.return_against or not parsed.get("preceding_invoice")
+                   else f"; original supplier invoice {parsed['preceding_invoice']} not found, set Return Against yourself")
+                if pi.is_return else f"Purchase Invoice {pi.name} created successfully as Draft")
         }
     except Exception as e:
         frappe.log_error(frappe.get_traceback(), "create_purchase_invoice_from_fta")

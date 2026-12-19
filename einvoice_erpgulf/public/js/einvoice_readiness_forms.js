@@ -1,6 +1,6 @@
 // E-invoicing help on the forms: open on the field to fix, and show what is missing.
 // Used with the E-Invoice Readiness page and the Submit check's "Fix" links.
-var EINV_NOTE_DOCTYPES = ["Customer", "Address", "Item", "Company", "Sales Invoice", "Supplier"];
+var EINV_NOTE_DOCTYPES = ["Customer", "Address", "Item", "Company", "Sales Invoice", "Purchase Invoice", "Supplier"];
 var EINV_HIGHLIGHT_ONLY = ["Item Tax Template", "Mode of Payment", "E-Invoice Provider Settings", "Bank Account"];
 
 function einvoice_open_fix(doctype, name, field) {
@@ -48,7 +48,7 @@ function einvoice_highlight(frm) {
 
 function einvoice_notes(frm) {
 	if (frm.is_new()) return;
-	if (frm.doctype === "Sales Invoice" && frm.doc.docstatus !== 0) return;
+	if (["Sales Invoice", "Purchase Invoice"].includes(frm.doctype) && frm.doc.docstatus !== 0) return;
 	frappe.call({
 		method: "einvoice_erpgulf.countries.ae.providers.microvista.readiness.get_form_notes",
 		args: { doctype: frm.doctype, name: frm.doc.name },

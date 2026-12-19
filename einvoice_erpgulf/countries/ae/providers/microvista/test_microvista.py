@@ -344,6 +344,58 @@ def test_webhook_reference_lookup():
 	assert find_invoice_reference({"nothing": "here"}) is None
 
 
+
+def test_debit_note_is_380_pointing_to_original():
+	doc = invoice([item(1, 20, 20)], is_debit_note=1, return_against="ACC-SINV-0000")
+	p = build(doc, [STANDARD], original_date="2026-12-01")
+	assert p["invoice"]["invoiceTypeCode"] == "380" and p["invoice"]["creditNoteReasonCode"] == ""
+	assert p["invoice"]["precedingInvoices"] == [{"precedingInvoiceReference": "ACC-SINV-0000", "precedingInvoiceIssueDate": "2026-12-01"}]
+	assert p["payment"]["paymentMeansTypeCode"] == "1"
+
+
+def test_self_billed_invoice_and_credit_note():
+	# Shape that Microvista's sandbox delivered (Dec 2026): supplier = seller, company = buyer "Buyer and supplier".
+	supplier = _dict(COMPANY, doctype="Supplier", name="SUP-1", company_name="Supplier LLC", tax_id="100000166800003")
+	company = _dict(CUSTOMER, doctype="Company", name="Sample Trading LLC", customer_name="Sample Trading LLC", custom_peppol_id="1000001666")
+	doc = invoice([item(1, 100, 100)], doctype="Purchase Invoice")
+	p = build_payload(doc, supplier, company, ADDRESS, ADDRESS, [STANDARD], "1000001668")
+	assert p["invoice"]["invoiceTypeCode"] == "389" and p["buyer"]["type"] == "Buyer and supplier"
+	assert p["seller"]["name"] == "Supplier LLC" and p["seller"]["vatIdentifier"] == "100000166800003" and p["seller"]["electronicAddress"] == "1000001668"
+	assert p["buyer"]["buyerName"] == "Sample Trading LLC" and p["buyer"]["electronicAddress"] == "1000001666"
+	ret = invoice([item(-1, 100, -100)], doctype="Purchase Invoice", is_return=1, return_against="ACC-PINV-0001",
+		custom_credit_note_reason_code="DL8.61.1.A-Cancellation")
+	p = build_payload(ret, supplier, company, ADDRESS, ADDRESS, [STANDARD], "1000001668", original_date="2026-12-01")
+	assert p["invoice"]["invoiceTypeCode"] == "261" and p["invoice"]["precedingInvoices"][0]["precedingInvoiceReference"] == "ACC-PINV-0001"
+	assert p["payment"]["paymentMeansTypeCode"] == ""
+	# a sales invoice stays BuyerOnly
+	assert build(invoice([item(1, 100, 100)]), [STANDARD])["buyer"]["type"] == "BuyerOnly"
+
+
+def test_self_billed_supplier_problems_name_the_supplier():
+	from unittest import mock
+
+	supplier = _dict(doctype="Supplier", name="SUP-1", company_name="Supplier LLC", tax_id="123")
+	company = _dict(CUSTOMER, doctype="Company", name="X", customer_name="X")
+	found = []
+	# frappe.throw needs a site; the problems are collected before it is called.
+	with mock.patch("frappe.throw"), mock.patch("frappe.utils.escape_html", str):
+		build_payload(invoice([item(1, 100, 100)], doctype="Purchase Invoice"), supplier, company, ADDRESS, ADDRESS, [STANDARD], "123", issues_out=found)
+	messages = " | ".join(f["message"] for f in found)
+	assert "Supplier: Tax ID" in messages and "Supplier: enter the Legal Registration" in messages and "TIN" not in messages.replace("Tax ID", "")
+
+
+def test_incoming_credit_note_and_self_billed():
+	base = {"Seller": {"Name": "Supplier LLC", "VATIdentifier": "100000166800003"},
+		"Items": [{"ItemName": "x", "InvoicedQuantity": 1, "ItemNetPrice": 100, "InvoiceLineNetAmount": 100, "InvoicedItemTaxRate": 5}]}
+	cn = parse_incoming({**base, "Invoice": {"InvoiceNumber": "SUP-CN-1", "InvoiceTypeCode": "381",
+		"PrecedingInvoices": [{"PrecedingInvoiceReference": "SUP-77", "PrecedingInvoiceIssueDate": "2026-07-15"}]}})
+	assert cn["is_return"] and not cn["self_billed"] and cn["preceding_invoice"] == "SUP-77"
+	assert parse_incoming({**base, "Invoice": {"InvoiceTypeCode": "81"}})["is_return"]
+	inv = parse_incoming({**base, "Invoice": {"InvoiceTypeCode": "380", "PrecedingInvoices": []}})
+	assert not inv["is_return"] and inv["preceding_invoice"] is None
+	assert parse_incoming({**base, "Invoice": {"InvoiceTypeCode": "389"}})["self_billed"]
+
+
 if __name__ == "__main__":
 	for name, fn in list(globals().items()):
 		if name.startswith("test_"):

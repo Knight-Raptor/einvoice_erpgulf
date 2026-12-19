@@ -1,11 +1,11 @@
-"""Microvista Technologies LLC: Sales Invoice -> generate-invoice JSON.
+"""Microvista Technologies LLC: Sales Invoice / self-billed Purchase Invoice -> generate-invoice JSON.
 
 Microvista rejects a payload with a missing key, so every section starts
 from a BLANK_* template holding all keys from their sample (API doc v3.0,
 section 8) and only the values we know are filled in.
 
 build_payload() is pure (docs in, dict out) so it can be checked without a
-site; sales_payload() loads the docs and is what the adapter calls.
+site; sales_payload() / purchase_payload() load the docs and are what the adapter calls.
 """
 
 import re
@@ -29,6 +29,12 @@ TAX_INVOICE = "380"
 CREDIT_NOTE = "381"
 COMMERCIAL_INVOICE = "480"  # supply not subject to VAT (category O)
 COMMERCIAL_CREDIT_NOTE = "81"
+# Self-billing: the company issues the invoice for its supplier (sandbox, Dec 2026: the supplier is
+# the seller and must be in Microvista's supplier master; the company is the buyer, typed below).
+SELF_BILLED_INVOICE = "389"
+SELF_BILLED_CREDIT_NOTE = "261"
+BUYER_ONLY = "BuyerOnly"
+BUYER_AND_SUPPLIER = "Buyer and supplier"
 DEFAULT_PAYMENT_MEANS = "1"  # "Instrument not defined"
 CREDIT_TRANSFER = "30"
 CARD_PAYMENTS = ("54", "55")
@@ -232,16 +238,19 @@ def _address(address):
 
 
 def seller_block(company, address, tin, problems, type_code=TAX_INVOICE):
-	reg_type, reg_no, authority, passport_country = _legal_registration(company, problems, _("Company"))
+	"""company: the Company, or the Supplier on a self-billed invoice."""
+	who = _(company.get("doctype") or "Company")
+	reg_type, reg_no, authority, passport_country = _legal_registration(company, problems, who)
 	if not (reg_type and reg_no):
 		# Mandatory for the seller in Microvista's attribute file (and refused by its API without it).
-		problems.append(issue(_("Company: enter the Legal Registration type and number (trade licence) on the Company."), company, "custom_trade_license_number"))
+		problems.append(issue(_("{0}: enter the Legal Registration type and number (trade licence).").format(who), company, "custom_trade_license_number"))
 	a = _address(address)
 	if a["country"] == "AE" and not a["emirate_code"]:
-		problems.append(issue(_("Company address: select the Emirate."), address, "emirate"))
+		problems.append(issue(_("{0} address: select the Emirate.").format(who), address, "emirate"))
 	if not is_trn(company.get("tax_id")):
-		problems.append(issue(_("Company: Tax ID must be the 15-digit TRN (starts with 1, ends with 03)."), company, "tax_id"))
-	if not is_tin(tin):
+		problems.append(issue(_("{0}: Tax ID must be the 15-digit TRN (starts with 1, ends with 03).").format(who), company, "tax_id"))
+	# A supplier's TIN comes from its TRN, checked just above.
+	if company.get("doctype") != "Supplier" and not is_tin(tin):
 		problems.append(issue(_("TIN {0} must be 10 digits starting with 1 (Participant ID on E-Invoice Provider Settings).").format(tin), doctype="E-Invoice Provider Settings", field="participant_id"))
 	return {
 		**BLANK_SELLER,
@@ -278,20 +287,23 @@ def buyer_endpoint(tin, country, flags):
 
 
 def buyer_block(customer, address, flags, type_code, problems):
-	reg_type, reg_no, authority, passport_country = _legal_registration(customer, problems, _("Customer"))
+	"""customer: the Customer, or the Company on a self-billed invoice."""
+	who = _(customer.get("doctype") or "Customer")
+	reg_type, reg_no, authority, passport_country = _legal_registration(customer, problems, who)
 	a = _address(address)
 	tin = tin_from_trn(customer.get("custom_peppol_id") or customer.get("tax_id"))
 	endpoint = buyer_endpoint(tin, a["country"], flags)
 	if flags[FLAG_FREE_ZONE] == "1" and not customer.get("custom_fz_beneficiary_id"):
-		problems.append(issue(_("Customer: FZ Beneficiary ID is required for a Free Trade Zone invoice."), customer, "custom_fz_beneficiary_id"))
+		problems.append(issue(_("{0}: FZ Beneficiary ID is required for a Free Trade Zone invoice.").format(who), customer, "custom_fz_beneficiary_id"))
 	if not reg_no and (type_code in (COMMERCIAL_INVOICE, COMMERCIAL_CREDIT_NOTE) or endpoint != tin):
-		problems.append(issue(_("Customer: Legal Registration number is required for an out-of-scope invoice or a buyer on a predefined endpoint (deemed supply, export, no TIN)."), customer, "custom_trade_license_number"))
+		problems.append(issue(_("{0}: Legal Registration number is required for an out-of-scope invoice or a buyer on a predefined endpoint (deemed supply, export, no TIN).").format(who), customer, "custom_trade_license_number"))
 	if a["country"] == "AE" and not a["emirate_code"]:
-		problems.append(issue(_("Customer address: select the Emirate."), address, "emirate"))
+		problems.append(issue(_("{0} address: select the Emirate.").format(who), address, "emirate"))
 	if a["country"] == "AE" and customer.get("tax_id") and not is_trn(customer.tax_id.strip()):
-		problems.append(issue(_("Customer: Tax ID must be the 15-digit TRN (starts with 1, ends with 03)."), customer, "tax_id"))
+		problems.append(issue(_("{0}: Tax ID must be the 15-digit TRN (starts with 1, ends with 03).").format(who), customer, "tax_id"))
 	return {
 		**BLANK_BUYER,
+		"type": BUYER_AND_SUPPLIER if type_code in (SELF_BILLED_INVOICE, SELF_BILLED_CREDIT_NOTE) else BUYER_ONLY,
 		"buyerName": customer.customer_name,
 		"tradingName": customer.customer_name,
 		"identifier": endpoint,
@@ -423,7 +435,11 @@ def detail_block(items, conversion_rate, rounding_adjustment=0):
 
 def invoice_type(doc, categories):
 	"""380 / 381, or 480 / 81 when every line is exempt or not subject to VAT:
-	Microvista refuses a 380 / 381 whose lines are only E and / or O."""
+	Microvista refuses a 380 / 381 whose lines are only E and / or O.
+	A Purchase Invoice is only ever sent as self-billing: 389 / 261.
+	A debit note stays a 380: Microvista has no debit note type."""
+	if doc.get("doctype") == "Purchase Invoice":
+		return SELF_BILLED_CREDIT_NOTE if doc.get("is_return") else SELF_BILLED_INVOICE
 	commercial = bool(categories) and categories <= {"E", "O"}
 	if doc.get("is_return"):
 		return COMMERCIAL_CREDIT_NOTE if commercial else CREDIT_NOTE
@@ -445,7 +461,7 @@ def payment_block(doc, flags, payment_means, bank, problems):
 		problems.append(issue(_("Payment by credit / debit card needs card details Microvista requires but ERPNext does not store: use another Payment Means Code on the Mode of Payment (e.g. 1 - Instrument not defined)."), field="payments"))
 	if code == CREDIT_TRANSFER:
 		if not (bank and bank.get("iban")):
-			problems.append(issue(_("Payment by credit transfer needs the company's default Bank Account with an IBAN."), doctype="Bank Account", field="iban"))
+			problems.append(issue(_("Payment by credit transfer needs a default Bank Account with an IBAN (the company's; the supplier's on a self-billed invoice)."), doctype="Bank Account", field="iban"))
 		else:
 			payment.update({
 				"paymentAccountIdentifier": bank["iban"],
@@ -477,7 +493,7 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 		# Microvista rule ibr-132-ae: the principal is identified by its 15-digit TRN, not the TIN.
 		problems.append(issue(_("Principal TRN must be the 15-digit TRN (starts with 1, ends with 03)."), field="custom_principal_id"))
 	if any(t["category"] == "AE" for t in line_taxes) and not customer.get("tax_id"):
-		problems.append(issue(_("Customer: TRN (Tax ID) is required for a reverse charge invoice."), customer, "tax_id"))
+		problems.append(issue(_("{0}: TRN (Tax ID) is required for a reverse charge invoice.").format(_(customer.get("doctype") or "Customer")), customer, "tax_id"))
 	if type_code in (COMMERCIAL_INVOICE, COMMERCIAL_CREDIT_NOTE) and "1" in (flags[FLAG_SUMMARY], flags[FLAG_MARGIN], flags[FLAG_DEEMED]):
 		problems.append(issue(_("An out-of-scope invoice (all lines exempt / not subject to VAT) cannot be a summary, margin scheme or deemed supply invoice."), field="custom_invoice_transaction_type_code"))
 	if (doc.get("custom_frequency_billing_code_list") or "") == "OTH" and not doc.get("custom_invoice_note"):
@@ -512,6 +528,12 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 				"precedingInvoiceReference": original,
 				"precedingInvoiceIssueDate": str(original_date) if original_date else None,
 			}]
+	elif doc.get("is_debit_note") and doc.get("return_against"):
+		# No debit note type at Microvista: a 380 that points to the original (reported on the sandbox, Dec 2026).
+		invoice["precedingInvoices"] = [{
+			"precedingInvoiceReference": doc.return_against,
+			"precedingInvoiceIssueDate": str(original_date) if original_date else None,
+		}]
 
 	detail = detail_block(items, conversion_rate, doc.get("rounding_adjustment"))
 	# Safety net: the VAT we send must be the VAT ERPNext charged. A mismatch means a wrong
@@ -638,4 +660,40 @@ def sales_payload(doc, tin, issues_out=None):
 		doc, company, customer, company_address, customer_address, line_taxes, tin,
 		payment_means=payment_means, original_date=original_date, shipping_address=shipping_address,
 		bank=_company_bank(doc.company) if payment_means == CREDIT_TRANSFER else None, issues_out=issues_out,
+	)
+
+
+def _supplier_bank(supplier):
+	filters = {"party_type": "Supplier", "party": supplier}
+	name = frappe.db.get_value("Bank Account", {**filters, "is_default": 1}) or frappe.db.get_value("Bank Account", filters)
+	return frappe.db.get_value("Bank Account", name, ["iban", "account_name", "bank"], as_dict=True) if name else None
+
+
+def purchase_payload(doc, tin, issues_out=None):
+	"""Self-billed invoice / credit note (389 / 261): the company writes the invoice for its
+	supplier, so the supplier is the seller and the company (TIN = tin) the buyer."""
+	supplier = frappe.get_cached_doc("Supplier", doc.supplier)
+	company = frappe.get_cached_doc("Company", doc.company)
+	supplier_address_name = doc.get("supplier_address") or frappe.db.get_value(
+		"Dynamic Link", {"link_doctype": "Supplier", "link_name": supplier.name, "parenttype": "Address"}, "parent")
+	if not supplier_address_name:
+		frappe.throw(_("Supplier {0} has no address.").format(supplier.name))
+	company_address_name = doc.get("billing_address") or doc.get("shipping_address")
+	seller = frappe._dict(supplier.as_dict(), company_name=supplier.supplier_name,
+		email=supplier.get("email_id"), phone_no=supplier.get("mobile_no"))
+	buyer = frappe._dict(company.as_dict(), customer_name=company.company_name, custom_peppol_id=tin)
+
+	default_rate = doc.taxes[0].rate if doc.get("taxes") else 0
+	line_taxes = [_line_tax(doc, item, default_rate) for item in doc.items]
+	_classification_from_item_master(doc)
+	original_date = (
+		frappe.db.get_value("Purchase Invoice", doc.return_against, "posting_date") if doc.get("return_against") else None
+	)
+	payment_means = split_code(doc.get("custom_payment_means_codes") or "")[0] or None
+	return build_payload(
+		doc, seller, buyer, frappe.get_doc("Address", supplier_address_name),
+		frappe.get_doc("Address", company_address_name) if company_address_name else None,
+		line_taxes, tin_from_trn(supplier.get("custom_peppol_id") or supplier.get("tax_id")),
+		payment_means=payment_means, original_date=original_date,
+		bank=_supplier_bank(supplier.name) if payment_means == CREDIT_TRANSFER else None, issues_out=issues_out,
 	)

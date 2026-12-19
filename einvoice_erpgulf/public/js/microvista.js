@@ -1,4 +1,4 @@
-// Microvista-only buttons (Sales Invoice, E-Invoice Provider Settings).
+// Microvista-only buttons (Sales Invoice, self-billed Purchase Invoice, E-Invoice Provider Settings).
 // Shown only when the company's provider / the settings row is Microvista.
 var MICROVISTA = "Microvista Technologies LLC";
 var MV_API = "einvoice_erpgulf.countries.ae.providers.microvista.api.";
@@ -16,9 +16,11 @@ function mv_table(rows, columns) {
 	return `<table class="table table-bordered table-sm"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
-frappe.ui.form.on("Sales Invoice", {
+// This file is loaded with each of these forms; register the invoice buttons once.
+var MV_INVOICE_EVENTS = {
 	async refresh(frm) {
 		if (frm.doc.docstatus !== 1) return;
+		if (frm.doctype === "Purchase Invoice" && !frm.doc.custom_submit_to_authority) return; // only self-billing is sent
 		const { message } = await frappe.db.get_value("Company", frm.doc.company, "custom_einvoice_provider");
 		if (!message || message.custom_einvoice_provider !== MICROVISTA) return;
 
@@ -77,7 +79,12 @@ frappe.ui.form.on("Sales Invoice", {
 			}, MV_GROUP);
 		}
 	},
-});
+};
+if (!window.__mv_invoice_loaded) {
+	window.__mv_invoice_loaded = true;
+	frappe.ui.form.on("Sales Invoice", MV_INVOICE_EVENTS);
+	frappe.ui.form.on("Purchase Invoice", MV_INVOICE_EVENTS);
+}
 
 frappe.ui.form.on("E-Invoice Provider Settings", {
 	refresh(frm) {

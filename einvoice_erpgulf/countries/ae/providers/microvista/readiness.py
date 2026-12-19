@@ -3,7 +3,8 @@ to the exact record and field, safe one-click fixes, and Microvista's errors exp
 
 Used by the E-Invoice Readiness page, the notes on Customer / Address / Item / Company /
 Sales Invoice forms, and the messages shown when Microvista refuses or rejects an invoice.
-Draft invoices are checked with the same rules as Submit (invoice_json.sales_payload).
+Draft invoices are checked with the same rules as Submit (invoice_json.sales_payload /
+purchase_payload for self-billing).
 """
 
 import re
@@ -170,11 +171,34 @@ def customer_issues(customer):
 	return out
 
 
-def supplier_issues(supplier):
-	s = frappe.db.get_value("Supplier", supplier, ["name", "supplier_name", "tax_id"], as_dict=True)
+def self_billing_suppliers(company=None):
+	"""Suppliers we write self-billed invoices for (Purchase Invoices with Submit to Authority ticked)."""
+	filters = {"custom_submit_to_authority": 1, "docstatus": ["<", 2]}
+	if company:
+		filters["company"] = company
+	return set(frappe.get_all("Purchase Invoice", filters=filters, pluck="supplier", distinct=True))
+
+
+def supplier_issues(supplier, self_billing=None):
+	s = frappe.db.get_value("Supplier", supplier, ["name", "supplier_name", "tax_id", "custom_trade_license_number"], as_dict=True)
 	if not s:
 		return []
 	out = []
+	if self_billing is None:
+		self_billing = supplier in self_billing_suppliers()
+	if self_billing:
+		# On a self-billed invoice the supplier is the seller: same rules as our own company.
+		if not is_trn((s.tax_id or "").strip()):
+			out.append(_issue("suppliers", "error", "Supplier", s.name, "tax_id", _("Self-billing: the supplier needs a valid TRN."), TRN_HELP, label=s.supplier_name))
+		if not s.custom_trade_license_number:
+			out.append(_issue("suppliers", "error", "Supplier", s.name, "custom_trade_license_number",
+				_("Self-billing: the supplier needs its trade licence number (type and authority too)."), label=s.supplier_name))
+		address = frappe.db.get_value("Dynamic Link", {"link_doctype": "Supplier", "link_name": s.name, "parenttype": "Address"}, "parent")
+		if not address:
+			out.append(_issue("suppliers", "error", "Supplier", s.name, None, _("Self-billing: the supplier has no address."), label=s.supplier_name))
+		else:
+			out += address_issues(address, "suppliers")
+		return out
 	country = frappe.db.sql("""select a.country from `tabAddress` a join `tabDynamic Link` l on l.parent = a.name
 		where l.link_doctype = 'Supplier' and l.link_name = %s and a.disabled = 0 limit 1""", supplier, pluck=True)
 	in_uae = not country or country[0] in UAE
@@ -233,13 +257,13 @@ def tax_issues(company):
 
 
 def invoice_issues(doc):
-	"""The exact Submit rules for one Sales Invoice, as readiness issues."""
+	"""The exact Submit rules for one Sales Invoice (or self-billed Purchase Invoice), as readiness issues."""
 	tin = frappe.db.get_value("E-Invoice Provider Settings", {"company": doc.company, "provider": PROVIDER, "enabled": 1}, "participant_id") \
 		or tin_from_trn(frappe.db.get_value("Company", doc.company, "tax_id"))
 	found = []
 	messages_before = len(frappe.local.message_log)
 	try:
-		invoice_json.sales_payload(doc, tin, issues_out=found)
+		(invoice_json.purchase_payload if doc.doctype == "Purchase Invoice" else invoice_json.sales_payload)(doc, tin, issues_out=found)
 	except frappe.ValidationError:
 		pass
 	finally:
@@ -257,8 +281,9 @@ def get_readiness(company: str):
 	# Everything that can end up on an e-invoice: every enabled customer and supplier, every sales item.
 	for customer in frappe.get_all("Customer", filters={"disabled": 0}, pluck="name"):
 		issues += customer_issues(customer)
+	self_billed = self_billing_suppliers(company)
 	for supplier in frappe.get_all("Supplier", filters={"disabled": 0}, pluck="name"):
-		issues += supplier_issues(supplier)
+		issues += supplier_issues(supplier, supplier in self_billed)
 	for item in frappe.get_all("Item", filters={"disabled": 0, "is_sales_item": 1, "custom_item_type_codes": ["is", "set"]}, pluck="name"):
 		issues += item_issues(item)
 	no_hs = frappe.db.count("Item", {"disabled": 0, "is_sales_item": 1, "is_stock_item": 1, "custom_hs_code_": ["is", "not set"]})
@@ -270,12 +295,17 @@ def get_readiness(company: str):
 	drafts = frappe.get_all("Sales Invoice", filters={"company": company, "docstatus": 0}, pluck="name", limit=500)
 	for name in drafts:
 		issues += invoice_issues(frappe.get_doc("Sales Invoice", name))
-	needs_action = frappe.get_all("Sales Invoice", filters={"company": company, "docstatus": 1,
-		"custom_reporting_status": ["in", ["failed", "rejected"]]}, fields=["name", "custom_reporting_status"])
-	for row in needs_action:
-		issues.append(_issue("invoices", "error", "Sales Invoice", row.name, None,
-			_("Refused or rejected by Microvista ({0}).").format(row.custom_reporting_status),
-			_("Open it, use Microvista > Errors to see why, fix the data and click Send Invoice."), label=row.name))
+	self_billed_drafts = frappe.get_all("Purchase Invoice", filters={"company": company, "docstatus": 0, "custom_submit_to_authority": 1}, pluck="name", limit=500)
+	for name in self_billed_drafts:
+		issues += invoice_issues(frappe.get_doc("Purchase Invoice", name))
+	drafts += self_billed_drafts
+	for doctype in ("Sales Invoice", "Purchase Invoice"):
+		needs_action = frappe.get_all(doctype, filters={"company": company, "docstatus": 1,
+			"custom_reporting_status": ["in", ["failed", "rejected"]]}, fields=["name", "custom_reporting_status"])
+		for row in needs_action:
+			issues.append(_issue("invoices", "error", doctype, row.name, None,
+				_("Refused or rejected by Microvista ({0}).").format(row.custom_reporting_status),
+				_("Open it, use Microvista > Errors to see why, fix the data and click Send Invoice."), label=row.name))
 	ready = sum(1 for d in drafts if not any(i["label"] == d for i in issues if i["section"] == "invoices"))
 	return {
 		"supported": True, "company": company, "issues": issues, "checklist": build_checklist(company, issues),
@@ -286,6 +316,8 @@ def get_readiness(company: str):
 		},
 		"drafts": {"total": len(drafts), "ready": ready},
 		"fixable": sum(1 for i in issues if i["fix"]),
+		"coverage": COVERAGE,
+		"test_documents": [[key, label] for key, (label, _p, _v) in TEST_DOCUMENTS.items()],
 	}
 
 
@@ -306,10 +338,12 @@ def get_form_notes(doctype: str, name: str):
 		return supplier_issues(name)
 	if doctype == "Company":
 		return company_issues(name) if name in microvista_companies() else []
-	if doctype == "Sales Invoice":
-		doc = frappe.get_doc("Sales Invoice", name)
+	if doctype in ("Sales Invoice", "Purchase Invoice"):
+		doc = frappe.get_doc(doctype, name)
 		if doc.docstatus != 0 or doc.company not in microvista_companies():
 			return []
+		if doctype == "Purchase Invoice" and not doc.get("custom_submit_to_authority"):
+			return []  # a normal supplier bill is not sent
 		return invoice_issues(doc) or [{"ready": True}]
 	return []
 
@@ -357,6 +391,9 @@ def auto_fix(fixes: str | list):
 
 # ---------------------------------------------------------------- Microvista's errors in plain words (phase 3)
 EXPLANATIONS = [
+	(r"supplier master", _("Self-billing: Microvista does not know this supplier."),
+		_("The supplier must be registered at Microvista (supplier master) before you can self-bill it. Check its TRN, or ask Microvista to add it.")),
+	(r"Invalid Buyer Type", _("Self-billing needs the buyer type \"Buyer and supplier\"."), _("Report this to your developer: the app sets it for Purchase Invoices.")),
 	(r"PARTICIPANT_NOT_REGIST|not registered", _("The buyer is not registered on the e-invoicing (Peppol) network yet."),
 		_("Check the customer's TRN. If it is right, the customer has to register with their own e-invoicing provider.")),
 	(r"ibr-102-ae|Standard rate additional VAT", _("The VAT breakdown has a margin scheme line that doesn't match the invoice lines."),
@@ -483,39 +520,111 @@ def build_checklist(company, issues):
 
 
 # ---------------------------------------------------------------- test my setup (part 2)
+# What Microvista takes and how each one is made in ERPNext (shown on the readiness page).
+COVERAGE = [
+	{"code": "380", "name": _("Tax invoice"), "erpnext": _("Sales Invoice"), "how": _("Submit: sent automatically."), "status": "sent"},
+	{"code": "381", "name": _("Credit note"), "erpnext": _("Sales Invoice return (Is Return, Return Against, reason code)"), "how": _("Submit: sent automatically."), "status": "sent"},
+	{"code": "480", "name": _("Out-of-scope invoice"), "erpnext": _("Sales Invoice whose lines are all O (not subject) or E (exempt)"), "how": _("Picked automatically from the VAT category."), "status": "sent"},
+	{"code": "81", "name": _("Out-of-scope credit note"), "erpnext": _("Return of an out-of-scope Sales Invoice"), "how": _("Picked automatically."), "status": "sent"},
+	{"code": "380", "name": _("Debit note"), "erpnext": _("Sales Invoice with Is Rate Adjustment Entry (Debit Note) and Return Against"), "how": _("Microvista has no debit note type: sent as a tax invoice that points to the original."), "status": "sent"},
+	{"code": "389", "name": _("Self-billed invoice"), "erpnext": _("Purchase Invoice with Submit to Authority ticked"), "how": _("Only when you write the invoice for your supplier (agreed with them). The supplier must be registered at Microvista."), "status": "sent"},
+	{"code": "261", "name": _("Self-billed credit note"), "erpnext": _("Purchase return of a self-billed invoice, Submit to Authority ticked"), "how": _("Same as above."), "status": "sent"},
+	{"code": "380 / 480", "name": _("Supplier's invoice (received)"), "erpnext": _("Draft Purchase Invoice"), "how": _("Fetched every 30 minutes (and by webhook); import with Get Incoming Invoices on a Purchase Invoice."), "status": "received"},
+	{"code": "381 / 81", "name": _("Supplier's credit note (received)"), "erpnext": _("Draft Purchase return, against the original supplier invoice when found"), "how": _("Same as above."), "status": "received"},
+	{"code": "-", "name": _("Normal supplier bill"), "erpnext": _("Purchase Invoice without Submit to Authority"), "how": _("Not sent: the supplier e-invoices it to you."), "status": "not_sent"},
+	{"code": "-", "name": _("B2C (individual) customer"), "erpnext": _("Sales Invoice to a customer marked B2C"), "how": _("Not sent: out of scope for UAE e-invoicing."), "status": "not_sent"},
+]
+
+# key -> (label, party, invoice fields). Fields given as (field, code) take the first option starting with code.
+TEST_DOCUMENTS = {
+	"380": (_("Tax invoice (standard rated)"), "Customer", {}),
+	"380-Z": (_("Tax invoice, zero rated"), "Customer", {"custom_vat_category": ("custom_vat_category", "Z ")}),
+	"export": (_("Export"), "Customer", {"custom_vat_category": ("custom_vat_category", "Z "),
+		"custom_invoice_transaction_type_code": ("custom_invoice_transaction_type_code", "XXXXXXX1")}),
+	"AE": (_("Reverse charge"), "Customer", {"custom_vat_category": ("custom_vat_category", "AE "),
+		"custom_rcm_nature_code": ("custom_rcm_nature_code", "DL")}),
+	"480": (_("Out of scope (not subject to VAT)"), "Customer", {"custom_vat_category": ("custom_vat_category", "O ")}),
+	"480-E": (_("Exempt (sent as out of scope)"), "Customer", {"custom_vat_category": ("custom_vat_category", "E "),
+		"custom_vat_exemption_reason_code": ("custom_vat_exemption_reason_code", "DL")}),
+	"381": (_("Credit note"), "Customer", {"is_return": 1}),
+	"81": (_("Out-of-scope credit note"), "Customer", {"is_return": 1, "custom_vat_category": ("custom_vat_category", "O ")}),
+	"debit": (_("Debit note"), "Customer", {"is_debit_note": 1}),
+	"389": (_("Self-billed invoice (Purchase Invoice)"), "Supplier", {"custom_submit_to_authority": 1}),
+	"261": (_("Self-billed credit note (purchase return)"), "Supplier", {"custom_submit_to_authority": 1, "is_return": 1}),
+}
+
+
+def _option(doctype, fieldname, code):
+	field = frappe.get_meta(doctype).get_field(fieldname)
+	return next((o for o in (field.options or "").split("\n") if o.startswith(code)), None) if field else None
+
+
 @frappe.whitelist()
-def test_setup(company: str, customer: str, item: str, qty: float = 1, rate: float = 100,
-		taxes_template: str | None = None, vat_category: str | None = None):
-	"""Build a sample invoice in memory (nothing is saved or sent) and run Microvista's rules on it."""
-	frappe.has_permission("Sales Invoice", "read", throw=True)
-	si = frappe.new_doc("Sales Invoice")
-	si.update({"company": company, "customer": customer, "posting_date": frappe.utils.today(),
+def test_setup(company: str, item: str, customer: str | None = None, qty: float = 1, rate: float = 100,
+		taxes_template: str | None = None, vat_category: str | None = None, document: str = "380", supplier: str | None = None):
+	"""Build a sample document in memory (nothing is saved or sent) and run Microvista's rules on it."""
+	label, party, fields = TEST_DOCUMENTS.get(document) or TEST_DOCUMENTS["380"]
+	doctype = "Purchase Invoice" if party == "Supplier" else "Sales Invoice"
+	frappe.has_permission(doctype, "read", throw=True)
+	party_name = supplier if party == "Supplier" else customer
+	if not party_name:
+		frappe.throw(_("Pick a {0}.").format(_(party)))
+	doc = frappe.new_doc(doctype)
+	doc.update({"company": company, party.lower(): party_name, "posting_date": frappe.utils.today(),
 		"due_date": frappe.utils.add_days(frappe.utils.today(), 30), "update_stock": 0,
 		"custom_vat_category": vat_category or "S - Standard rated"})
-	si.append("items", {"item_code": item, "qty": frappe.utils.flt(qty) or 1, "rate": frappe.utils.flt(rate) or 100})
+	for field, value in fields.items():
+		doc.set(field, _option(doctype, *value) if isinstance(value, tuple) else value)
+	sign = -1 if doc.get("is_return") else 1
+	doc.append("items", {"item_code": item, "qty": sign * (frappe.utils.flt(qty) or 1), "rate": frappe.utils.flt(rate) or 100})
 	messages_before = len(frappe.local.message_log)
+	note = None
 	try:
-		si.set_missing_values()
-		primary = frappe.db.get_value("Customer", customer, "customer_primary_address")
-		if primary:  # the address a correctly set up invoice uses
-			si.customer_address = primary
-		template = taxes_template or (frappe.db.sql("""select t.name from `tabSales Taxes and Charges Template` t
-			join `tabSales Taxes and Charges` r on r.parent = t.name where t.company = %s and t.disabled = 0 and r.rate = 5 limit 1""", company, pluck=True) or [None])[0]
+		doc.set_missing_values()
+		if party == "Customer":
+			primary = frappe.db.get_value("Customer", customer, "customer_primary_address")
+			if primary:  # the address a correctly set up invoice uses
+				doc.customer_address = primary
+		else:
+			doc.supplier_address = doc.get("supplier_address") or frappe.db.get_value(
+				"Dynamic Link", {"link_doctype": "Supplier", "link_name": supplier, "parenttype": "Address"}, "parent")
+			if not doc.get("billing_address"):
+				from frappe.contacts.doctype.address.address import get_company_address
+				doc.billing_address = get_company_address(company).company_address
+		if doc.get("is_return") or doc.get("is_debit_note"):
+			# Point to the party's latest invoice; a credit note with none uses VD (volume discount).
+			filters = {"company": company, party.lower(): party_name, "docstatus": 1, "is_return": 0}
+			if party == "Supplier":
+				filters["custom_submit_to_authority"] = 1
+			doc.return_against = frappe.db.get_value(doctype, filters, "name", order_by="posting_date desc")
+			if doc.is_return:
+				doc.custom_credit_note_reason_code = _option(doctype, "custom_credit_note_reason_code", "DL8.61.1.A" if doc.return_against else "VD")
+			note = _("Against {0}.").format(doc.return_against) if doc.return_against else _("No earlier invoice found for this party, so it is tested as a volume discount (VD) credit note.")
+			if doc.get("is_debit_note") and not doc.return_against:
+				note = _("No earlier invoice for this customer: the debit note is tested without a reference.")
+		if document == "export":
+			note = _("The customer's address is used as the delivery address, so pick a customer abroad.")
+		category = invoice_json.vat_category_code(doc.custom_vat_category)
+		tax_doctype = "Purchase Taxes and Charges" if party == "Supplier" else "Sales Taxes and Charges"
+		template = taxes_template
+		if not template and category == "S":
+			template = (frappe.db.sql(f"""select t.name from `tab{tax_doctype} Template` t
+				join `tab{tax_doctype}` r on r.parent = t.name where t.company = %s and t.disabled = 0 and r.rate = 5 limit 1""", company, pluck=True) or [None])[0]
 		if template:
 			from erpnext.controllers.accounts_controller import get_taxes_and_charges
-			si.taxes_and_charges = template
-			si.set("taxes", get_taxes_and_charges("Sales Taxes and Charges Template", template))
-		si.calculate_taxes_and_totals()
+			doc.taxes_and_charges = template
+			doc.set("taxes", get_taxes_and_charges(f"{tax_doctype} Template", template))
+		doc.calculate_taxes_and_totals()
 	except Exception as e:
 		del frappe.local.message_log[messages_before:]
-		return {"ok": False, "issues": [{"problem": _("ERPNext could not make the sample invoice: {0}").format(frappe.utils.strip_html(str(e)))}]}
-	si.name = "SETUP-TEST"
+		return {"ok": False, "issues": [{"problem": _("ERPNext could not make the sample document: {0}").format(frappe.utils.strip_html(str(e)))}]}
+	doc.name = "SETUP-TEST"
 	tin = frappe.db.get_value("E-Invoice Provider Settings", {"company": company, "provider": PROVIDER, "enabled": 1}, "participant_id") \
 		or tin_from_trn(frappe.db.get_value("Company", company, "tax_id"))
 	found = []
 	payload = None
 	try:
-		payload = invoice_json.sales_payload(si, tin, issues_out=found)
+		payload = (invoice_json.purchase_payload if party == "Supplier" else invoice_json.sales_payload)(doc, tin, issues_out=found)
 	except frappe.ValidationError:
 		pass
 	finally:
@@ -523,9 +632,10 @@ def test_setup(company: str, customer: str, item: str, qty: float = 1, rate: flo
 	summary = None
 	if payload:
 		inv, det = payload["invoice"], payload["invoiceDetail"]
-		summary = {"type": inv["invoiceTypeCode"], "seller": payload["seller"]["name"], "seller_trn": payload["seller"]["vatIdentifier"],
+		summary = {"document": label, "type": inv["invoiceTypeCode"], "seller": payload["seller"]["name"], "seller_trn": payload["seller"]["vatIdentifier"],
 			"buyer": payload["buyer"]["buyerName"], "buyer_endpoint": payload["buyer"]["electronicAddress"],
-			"net": det["invoiceTotalAmountWithoutTax"], "vat": det["invoiceTotalTaxAmount"], "total": det["invoiceTotalAmountWithTax"]}
-	return {"ok": payload is not None, "summary": summary, "payload": payload,
+			"net": det["invoiceTotalAmountWithoutTax"], "vat": det["invoiceTotalTaxAmount"], "total": det["invoiceTotalAmountWithTax"],
+			"preceding": ", ".join(p["precedingInvoiceReference"] for p in inv.get("precedingInvoices") or [])}
+	return {"ok": payload is not None, "summary": summary, "payload": payload, "note": note,
 		"issues": [{"problem": p["message"], "doctype": p["doctype"] if p["name"] != "SETUP-TEST" else None,
 			"name": p["name"] if p["name"] != "SETUP-TEST" else None, "field": p["field"]} for p in found]}
