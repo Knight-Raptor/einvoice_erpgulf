@@ -119,6 +119,11 @@ def customer_address_name(customer):
 		customer, pluck=True)
 
 
+def customer_addresses(customer):
+	return frappe.db.sql("""select a.name, a.address_type from `tabAddress` a join `tabDynamic Link` l on l.parent = a.name
+		where l.link_doctype = 'Customer' and l.link_name = %s and a.disabled = 0""", customer, as_dict=True)
+
+
 def customer_issues(customer):
 	c = frappe.db.get_value("Customer", customer, ["name", "customer_name", "tax_id", "custom_is_b2c_customer",
 		"custom_legal_registration_identifier_type", "custom_trade_license_number", "custom_legal_registration_authority"], as_dict=True)
@@ -129,11 +134,13 @@ def customer_issues(customer):
 	if isinstance(address, list):
 		address = address[0] if address else None
 	country = frappe.db.get_value("Address", address, "country") if address else None
+	walk_in = bool(re.search(r"\b(cash|walk[\s-]?in|counter|retail)\b", c.customer_name or "", re.I))
 	if not address:
 		out.append(_issue("customers", "error", "Customer", c.name, None, _("The customer has no address."),
-			_("Add an address with address line, city and country (and the emirate for the UAE)."), label=label))
-	else:
-		out += [dict(i, label=label) for i in address_issues(address, "customers")]
+			_("If this is a walk-in or individual customer, tick Is B2C Customer instead (B2C is not e-invoiced).") if walk_in
+			else _("Add an address with address line, city and country (and the emirate for the UAE)."), label=label))
+	for linked in customer_addresses(customer):  # billing and shipping: any of them can be used on an invoice
+		out += [dict(i, label=f"{label} ({linked.address_type or _('Address')})") for i in address_issues(linked.name, "customers")]
 	tax_id = c.tax_id or ""
 	in_uae = country in UAE or not country
 	if in_uae and tax_id:
@@ -146,7 +153,8 @@ def customer_issues(customer):
 		out.append(_issue("customers", "error", "Customer", c.name, "custom_trade_license_number",
 			_("Trade licence or passport number missing for a customer outside the UAE or without a TRN.")
 			if country and country not in UAE else _("No TRN and no trade licence number."),
-			_("Microvista needs a legal registration number for these buyers. Set the type too (Commercial/Trade license, Passport...)."), label=label))
+			_("If this is a walk-in or individual customer, tick Is B2C Customer instead (B2C is not e-invoiced).") if walk_in
+			else _("Microvista needs a legal registration number for these buyers. Set the type too (Commercial/Trade license, Passport...)."), label=label))
 	reg = LEGAL_REGISTRATION_TYPES.get(c.custom_legal_registration_identifier_type or "")
 	if c.custom_trade_license_number and reg == "TL" and not c.custom_legal_registration_authority:
 		out.append(_issue("customers", "error", "Customer", c.name, "custom_legal_registration_authority",
@@ -154,6 +162,24 @@ def customer_issues(customer):
 	if c.custom_trade_license_number and reg == "PAS" and not c.custom_legal_registration_authority:
 		out.append(_issue("customers", "error", "Customer", c.name, "custom_legal_registration_authority",
 			_("The passport's issuing country is missing."), _("Enter the country code in Legal Registration Authority, e.g. IN."), label=label))
+	return out
+
+
+def supplier_issues(supplier):
+	s = frappe.db.get_value("Supplier", supplier, ["name", "supplier_name", "tax_id"], as_dict=True)
+	if not s:
+		return []
+	out = []
+	country = frappe.db.sql("""select a.country from `tabAddress` a join `tabDynamic Link` l on l.parent = a.name
+		where l.link_doctype = 'Supplier' and l.link_name = %s and a.disabled = 0 limit 1""", supplier, pluck=True)
+	in_uae = not country or country[0] in UAE
+	if in_uae and s.tax_id and not is_trn(s.tax_id.strip()):
+		out.append(_issue("suppliers", "warning", "Supplier", s.name, "tax_id", _("The TRN looks wrong: {0}").format(s.tax_id),
+			_("Received e-invoices are matched to suppliers by TRN. ") + TRN_HELP, label=s.supplier_name,
+			fix="trim_supplier_trn" if is_trn(s.tax_id.strip()) else None))
+	elif in_uae and not s.tax_id:
+		out.append(_issue("suppliers", "warning", "Supplier", s.name, "tax_id", _("No TRN on this UAE supplier."),
+			_("Received e-invoices are matched to suppliers by TRN; without it the supplier is looked up by name only."), label=s.supplier_name))
 	return out
 
 
@@ -183,8 +209,17 @@ def tax_issues(company):
 		elif t.custom_vat_category.startswith("E") and not t.custom_vat_exemption_reason_code:
 			out.append(_issue("tax", "warning", "Item Tax Template", t.name, "custom_vat_exemption_reason_code",
 				_("Exempt template without an exemption reason."), _("Needed before it is used on an invoice.")))
-	for m in frappe.get_all("Mode of Payment", filters={"enabled": 1}, fields=["name", "custom_payment_means_codes"]):
+	modes = frappe.get_all("Mode of Payment", filters={"enabled": 1}, fields=["name", "custom_payment_means_codes"])
+	if any((m.custom_payment_means_codes or "").startswith(invoice_json.CREDIT_TRANSFER + " ") for m in modes) \
+			and not (invoice_json._company_bank(company) or {}).get("iban"):
+		out.append(_issue("tax", "error", "Bank Account", None, "iban",
+			_("A payment mode uses credit transfer, but the company has no default bank account with an IBAN."),
+			_("Microvista needs the IBAN on credit transfer invoices. Open Bank Account, mark the company account as default and add its IBAN.")))
+	for m in modes:
 		code = (m.custom_payment_means_codes or "").split(" - ")[0]
+		if not code:
+			out.append(_issue("tax", "warning", "Mode of Payment", m.name, "custom_payment_means_codes",
+				_("No payment means code on this payment mode."), _("Pick the code that matches, e.g. 10 - Cash or 30 - Credit transfer.")))
 		if code in invoice_json.CARD_PAYMENTS:
 			out.append(_issue("tax", "warning", "Mode of Payment", m.name, "custom_payment_means_codes",
 				_("Card payments can't be e-invoiced through Microvista (it needs card details ERPNext doesn't keep)."),
@@ -214,21 +249,20 @@ def get_readiness(company: str):
 	if frappe.db.get_value("Company", company, "custom_einvoice_provider") != PROVIDER:
 		return {"supported": False}
 	issues = company_issues(company)
-	customers = frappe.db.sql_list("""select distinct customer from `tabSales Invoice` where company = %s and docstatus < 2
-		union select name from `tabCustomer` where creation >= date_sub(now(), interval 90 day) and disabled = 0""", company)
-	for customer in customers:
+	# Everything that can end up on an e-invoice: every enabled customer and supplier, every sales item.
+	for customer in frappe.get_all("Customer", filters={"disabled": 0}, pluck="name"):
 		issues += customer_issues(customer)
-	items = frappe.db.sql_list("select distinct sii.item_code from `tabSales Invoice Item` sii join `tabSales Invoice` si on si.name = sii.parent where si.company = %s", company)
-	for item in items:
+	for supplier in frappe.get_all("Supplier", filters={"disabled": 0}, pluck="name"):
+		issues += supplier_issues(supplier)
+	for item in frappe.get_all("Item", filters={"disabled": 0, "is_sales_item": 1, "custom_item_type_codes": ["is", "set"]}, pluck="name"):
 		issues += item_issues(item)
-	no_hs = frappe.db.sql("""select count(distinct i.name) from `tabItem` i join `tabSales Invoice Item` sii on sii.item_code = i.name
-		join `tabSales Invoice` si on si.name = sii.parent where si.company = %s and i.is_stock_item = 1 and ifnull(i.custom_hs_code_, '') = ''""", company)[0][0]
+	no_hs = frappe.db.count("Item", {"disabled": 0, "is_sales_item": 1, "is_stock_item": 1, "custom_hs_code_": ["is", "not set"]})
 	if no_hs:
 		issues.append(_issue("items", "warning", "Item", None, "custom_hs_code_",
 			_("{0} goods have no HS code. Microvista doesn't require it, but it is good to have.").format(no_hs),
 			_("Open the item list to add them."), label=_("{0} items").format(no_hs)))
 	issues += tax_issues(company)
-	drafts = frappe.get_all("Sales Invoice", filters={"company": company, "docstatus": 0}, pluck="name", limit=50)
+	drafts = frappe.get_all("Sales Invoice", filters={"company": company, "docstatus": 0}, pluck="name", limit=500)
 	for name in drafts:
 		issues += invoice_issues(frappe.get_doc("Sales Invoice", name))
 	needs_action = frappe.get_all("Sales Invoice", filters={"company": company, "docstatus": 1,
@@ -241,6 +275,10 @@ def get_readiness(company: str):
 	return {
 		"supported": True, "company": company, "issues": issues,
 		"counts": {"errors": sum(i["severity"] == "error" for i in issues), "warnings": sum(i["severity"] == "warning" for i in issues)},
+		"checked": {
+			"customers": frappe.db.count("Customer", {"disabled": 0}), "suppliers": frappe.db.count("Supplier", {"disabled": 0}),
+			"items": frappe.db.count("Item", {"disabled": 0, "is_sales_item": 1}), "drafts": len(drafts),
+		},
 		"drafts": {"total": len(drafts), "ready": ready},
 		"fixable": sum(1 for i in issues if i["fix"]),
 	}
@@ -259,6 +297,8 @@ def get_form_notes(doctype: str, name: str):
 		return address_issues(name, "company" if "Company" in links else "customers") if {"Customer", "Company"} & set(links) else []
 	if doctype == "Item":
 		return item_issues(name)
+	if doctype == "Supplier":
+		return supplier_issues(name)
 	if doctype == "Company":
 		return company_issues(name) if name in microvista_companies() else []
 	if doctype == "Sales Invoice":
@@ -288,6 +328,9 @@ def apply_fix(fix, doctype, name):
 		return True
 	if fix == "country_uae" and doctype == "Address":
 		_apply("Address", name, "country", "United Arab Emirates", _("standard country name"))
+		return True
+	if fix == "trim_supplier_trn" and doctype == "Supplier":
+		_apply("Supplier", name, "tax_id", (frappe.db.get_value("Supplier", name, "tax_id") or "").strip(), _("extra spaces"))
 		return True
 	if fix == "trim_trn" and doctype == "Customer":
 		_apply("Customer", name, "tax_id", (frappe.db.get_value("Customer", name, "tax_id") or "").strip(), _("extra spaces"))

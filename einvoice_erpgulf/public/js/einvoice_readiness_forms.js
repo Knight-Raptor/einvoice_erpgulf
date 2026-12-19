@@ -1,6 +1,6 @@
 // E-invoicing help on the forms: open on the field to fix, and show what is missing.
 // Used with the E-Invoice Readiness page and the Submit check's "Fix" links.
-var EINV_NOTE_DOCTYPES = ["Customer", "Address", "Item", "Company", "Sales Invoice"];
+var EINV_NOTE_DOCTYPES = ["Customer", "Address", "Item", "Company", "Sales Invoice", "Supplier"];
 var EINV_HIGHLIGHT_ONLY = ["Item Tax Template", "Mode of Payment", "E-Invoice Provider Settings", "Bank Account"];
 
 function einvoice_open_fix(doctype, name, field) {

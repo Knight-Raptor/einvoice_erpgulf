@@ -132,7 +132,10 @@ doctype_js = {
     "Item Tax Template": "public/js/einvoice_readiness_forms.js",
     "Mode of Payment": "public/js/einvoice_readiness_forms.js",
     "Bank Account": "public/js/einvoice_readiness_forms.js",
-    "Supplier": "public/js/marmin_party.js",
+    "Supplier": [
+        "public/js/marmin_party.js",
+        "public/js/einvoice_readiness_forms.js",
+    ],
 }
 doctype_list_js = {
     "Sales Invoice": "public/js/bulk_submit.js",
