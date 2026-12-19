@@ -231,64 +231,93 @@ def get_due_date(sales_invoice_doc, issue_date):
             frappe.throw(_("Payment Due Date must be equal to or after the Issue Date"))
     return due_date.strftime("%Y-%m-%d")
 
+# def get_invoice_period(sales_invoice_doc):
+#     """
+#     IBG-14 / UAE compliant InvoicePeriod resolver
+#     """
+#     ALLOWED_DESCRIPTION_CODES = {
+#         "DLY", "WKY", "Q15", "MTH", "Q45",
+#         "Q60", "QTR", "YRL", "HYR", "OTH"
+#     }
+#     # start_date = sales_invoice_doc.posting_date
+#     # end_date = sales_invoice_doc.due_date
+#     start_date = sales_invoice_doc.posting_date
+#     end_date = sales_invoice_doc.due_date
+
+#     if start_date and end_date and getdate(end_date) < getdate(start_date):
+#         if sales_invoice_doc.get("is_pos"):
+#             end_date = start_date  # paid at the counter: period is the day of issue
+#         else:
+#             frappe.throw(_("Invoice Period End Date (Payment Due Date) cannot be before the Posting Date."))
+#     description_code = sales_invoice_doc.custom_frequency_billing_code_list
+#     if start_date and end_date and not description_code:
+#         frappe.throw(_(
+#             "Please select a Frequency of Billing (Invoice Period Description Code)"
+#         ))
+#     if description_code and description_code not in ALLOWED_DESCRIPTION_CODES:
+#         frappe.throw(_(
+#             f"Invalid Invoice Period Description Code: {description_code}"
+#         ))
+#     if end_date and not start_date:
+#         frappe.throw(_(             
+#             "Invoice Period Start Date is mandatory when End Date is provided"
+#         ))
+
+#     if getattr(sales_invoice_doc, "custom_invoice_transaction_type_code", None) == "X1XXXXX : Deemed supply transaction":
+#         if not start_date or not end_date or not description_code:
+#             frappe.throw(_(
+#                 "Invoice Period (Start Date, End Date and Frequency) "
+#                 "is mandatory for Summary Invoices"
+#             ))
+#     if not start_date and not end_date:
+#         return None
+
+    # return {
+    #     "start_date": start_date.strftime("%Y-%m-%d") if start_date else None,
+    #     "end_date": end_date.strftime("%Y-%m-%d") if end_date else None,
+    #     "description_code": description_code
+    # }
+
 def get_invoice_period(sales_invoice_doc):
-    """
-    IBG-14 / UAE compliant InvoicePeriod resolver
-    """
-    ALLOWED_DESCRIPTION_CODES = {
-        "DLY", "WKY", "Q15", "MTH", "Q45",
-        "Q60", "QTR", "YRL", "HYR", "OTH"
-    }
-    # start_date = sales_invoice_doc.posting_date
-    # end_date = sales_invoice_doc.due_date
-    start_date = sales_invoice_doc.posting_date
-    end_date = sales_invoice_doc.due_date
+    """IBG-14: actual service period. From the items' Service Start/End Date,
+    else the invoice From/To Date. Not derived from posting/due date."""
+    ALLOWED = {"DLY", "WKY", "Q15", "MTH", "Q45", "Q60", "QTR", "YRL", "HYR", "OTH"}
+    starts = [getdate(i.service_start_date) for i in sales_invoice_doc.items if i.get("service_start_date")]
+    ends = [getdate(i.service_end_date) for i in sales_invoice_doc.items if i.get("service_end_date")]
+    start_date = min(starts) if starts else sales_invoice_doc.get("from_date")
+    end_date = max(ends) if ends else sales_invoice_doc.get("to_date")
+    code = sales_invoice_doc.get("custom_frequency_billing_code_list")
+    tx = (sales_invoice_doc.get("custom_invoice_transaction_type_code") or "").split(":")[0].strip()
 
-    if start_date and end_date and getdate(end_date) < getdate(start_date):
-        if sales_invoice_doc.get("is_pos"):
-            end_date = start_date  # paid at the counter: period is the day of issue
-        else:
-            frappe.throw(_("Invoice Period End Date (Payment Due Date) cannot be before the Posting Date."))
-    description_code = sales_invoice_doc.custom_frequency_billing_code_list
-    if start_date and end_date and not description_code:
-        frappe.throw(_(
-            "Please select a Frequency of Billing (Invoice Period Description Code)"
-        ))
-    if description_code and description_code not in ALLOWED_DESCRIPTION_CODES:
-        frappe.throw(_(
-            f"Invalid Invoice Period Description Code: {description_code}"
-        ))
-    if end_date and not start_date:
-        frappe.throw(_(             
-            "Invoice Period Start Date is mandatory when End Date is provided"
-        ))
-
-    if getattr(sales_invoice_doc, "custom_invoice_transaction_type_code", None) == "X1XXXXX : Deemed supply transaction":
-        if not start_date or not end_date or not description_code:
-            frappe.throw(_(
-                "Invoice Period (Start Date, End Date and Frequency) "
-                "is mandatory for Summary Invoices"
-            ))
     if not start_date and not end_date:
+        if tx in ("XXX1XXX", "XXXX1XX"):
+            frappe.throw(_("Service period (Service Start/End Date) is mandatory for summary / continuous supply invoices."))
         return None
+    if not (start_date and end_date):
+        frappe.throw(_("Please enter both the service start and end date."))
+    if getdate(end_date) < getdate(start_date):
+        frappe.throw(_("Service end date cannot be before the start date."))
+    if not code:
+        frappe.throw(_("Please select a Frequency of Billing (e.g. MTH for monthly services)."))
+    if code not in ALLOWED:
+        frappe.throw(_("Invalid Invoice Period Description Code: {0}").format(code))
 
     return {
-        "start_date": start_date.strftime("%Y-%m-%d") if start_date else None,
-        "end_date": end_date.strftime("%Y-%m-%d") if end_date else None,
-        "description_code": description_code
+        "start_date": getdate(start_date).strftime("%Y-%m-%d"),
+        "end_date": getdate(end_date).strftime("%Y-%m-%d"),
+        "description_code": code,
     }
 
 def get_invoice_notes(sales_invoice_doc):
-    """
-    IBT-022 / ibr-160-ae compliant Invoice Note resolver
-    """
-    frequency_code = sales_invoice_doc.custom_frequency_billing_code_list
-    invoice_note = getattr(sales_invoice_doc, "custom_invoice_note", None)
+    """IBT-022 / ibr-160-ae Invoice Note. A credit note never carries the
+    original invoice's "Tax Invoice" text."""
+    frequency_code = sales_invoice_doc.get("custom_frequency_billing_code_list")
+    invoice_note = (sales_invoice_doc.get("custom_invoice_note") or "").strip()
+    if sales_invoice_doc.is_return and invoice_note.lower() in ("", "tax invoice"):
+        invoice_note = "Credit Note"
     if frequency_code == "OTH" and not invoice_note:
-        frappe.throw(_(
-            "Invoice Note (IBT-022) is mandatory when Frequency of Billing is 'OTH'"
-        ))
-    return invoice_note
+        frappe.throw(_("Invoice Note (IBT-022) is mandatory when Frequency of Billing is 'OTH'"))
+    return invoice_note or None
 
 def get_issue_time(sales_invoice_doc):
     """IBT-010 / ibr-128-ae compliant Issue Time resolver.
@@ -405,12 +434,14 @@ def validate_receiving_party_fields(
     #     errors.append("IBR-144-ae: Country subdivision / Emirate (IBT-054) MUST be provided in customer address")
     if address_data.country != "United Arab Emirates" and address_data.emirate:
         errors.append("IBR-144-ae: Emirate should only be provided for the United Arab Emirates.")
-    if not address_data.pincode:
-        errors.append("IBR-144-ae: Postal zone (IBT-056) MUST be provided in customer address")
+    if address_data.country != "United Arab Emirates" and not (address_data.state or "").strip():
+        errors.append("IBR-144-ae: State / Province MUST be provided in customer address for non-UAE customers")
+    # if not address_data.pincode:
+    #     errors.append("IBR-144-ae: Postal zone (IBT-056) MUST be provided in customer address")
     if not address_data.country:
         errors.append("IBR-008: Country code (IBT-055) MUST be provided in customer address")
-    if not address_data.email_id:
-        errors.append("IBR-011: Electronic email id (IBT-049) MUST be provided in customer address")
+    # if not address_data.email_id:
+    #     errors.append("IBR-011: Electronic email id (IBT-049) MUST be provided in customer address")
     if is_credit_note or is_out_of_scope:
         if not customer_doc.custom_trade_license_number:
             errors.append(
@@ -459,42 +490,71 @@ def get_item_data(sales_invoice_doc, vat_rate):
         if item.qty <= 0 and not sales_invoice_doc.is_return:
             frappe.throw(_(f"Invoiced quantity must be greater than zero for item {item.item_name}"))
 
-        if not item.custom_item_type_codes:
-            frappe.throw(_("Item type (Goods / Services / Both) missing for item{0}", [item.item_name]))
-        if item.custom_item_type_codes == "G - Goods" and not item.custom_hs_code_:
-            frappe.throw(_("HS code missing for item{0}", [item.item_name]))
+        # if not item.custom_item_type_codes:
+        #     frappe.throw(_("Item type (Goods / Services / Both) missing for item{0}", [item.item_name]))
+        # if item.custom_item_type_codes == "G - Goods" and not item.custom_hs_code_:
+        #     frappe.throw(_("HS code missing for item{0}", [item.item_name]))
 
-        if item.custom_item_type_codes == "S - Services" and not item.custom_sac_code:
-            frappe.throw(_("SAC code missing for item{0}", [item.item_name]))
+        # if item.custom_item_type_codes == "S - Services" and not item.custom_sac_code:
+        #     frappe.throw(_("SAC code missing for item{0}", [item.item_name]))
 
-        if item.custom_item_type_codes == "B - Both" and (not item.custom_hs_code_ or not item.custom_sac_code):
-            frappe.throw(_("HS/SAC code missing for item{0}", [item.item_name]))
+        # if item.custom_item_type_codes == "B - Both" and (not item.custom_hs_code_ or not item.custom_sac_code):
+        #     frappe.throw(_("HS/SAC code missing for item{0}", [item.item_name]))
+                # Item type / HS / SAC are optional for Flick. Take them from the invoice row,
+        # falling back to the Item master (covers codes added to the Item later).
+        item_type, hs_code, sac_code = item.get("custom_item_type_codes"), item.get("custom_hs_code_"), item.get("custom_sac_code")
+        if not (item_type and (hs_code or sac_code)):
+            master = frappe.db.get_value(
+                "Item", item.item_code,
+                ["custom_item_type_codes", "custom_hs_code_", "custom_sac_code"], as_dict=True,
+            ) or {}
+            item_type = item_type or master.get("custom_item_type_codes")
+            hs_code = hs_code or master.get("custom_hs_code_")
+            sac_code = sac_code or master.get("custom_sac_code")
+
+        # If any item has an item tax template, enforce it for all
+        # if any_item_tax_template and not item.item_tax_template:
+        #     frappe.throw(_("Item {item.item_name} must have an Item Tax Template because other items have one."))
+
+        # # Classification & commodity
+        # if item.custom_item_type_codes == "G - Goods":
+        #     classification_code = item.custom_hs_code_
+        #     hs_code = item.custom_hs_code_
+        #     sac_code = None
+        #     commodity_code = "G"
+        # elif item.custom_item_type_codes == "S - Services":
+        #     classification_code = item.custom_sac_code
+        #     hs_code = None
+        #     sac_code = item.custom_sac_code
+        #     commodity_code = "S"
+        # elif item.custom_item_type_codes == "B - Both":
+        #     classification_code = item.custom_hs_code_  # HS primary
+        #     hs_code = item.custom_hs_code_
+        #     sac_code = item.custom_sac_code
+        #     commodity_code = "B"
+
+        # # Amounts
+        # net = Decimal(str(item.net_amount))   # excl. VAT: same as amount when exclusive, VAT removed when inclusive
+        
+        commodity_code = (item_type or "").split(" - ")[0].strip() or None   # "G" / "S" / "B"
+        if commodity_code == "G":
+            sac_code = None
+            if not hs_code:
+                commodity_code = None
+        elif commodity_code == "S":
+            hs_code = None
+            if not sac_code:
+                commodity_code = None
+        elif commodity_code == "B" and not (hs_code or sac_code):
+            commodity_code = None
 
         # If any item has an item tax template, enforce it for all
         if any_item_tax_template and not item.item_tax_template:
-            frappe.throw(_("Item {item.item_name} must have an Item Tax Template because other items have one."))
-
-        # Classification & commodity
-        if item.custom_item_type_codes == "G - Goods":
-            classification_code = item.custom_hs_code_
-            hs_code = item.custom_hs_code_
-            sac_code = None
-            commodity_code = "G"
-        elif item.custom_item_type_codes == "S - Services":
-            classification_code = item.custom_sac_code
-            hs_code = None
-            sac_code = item.custom_sac_code
-            commodity_code = "S"
-        elif item.custom_item_type_codes == "B - Both":
-            classification_code = item.custom_hs_code_  # HS primary
-            hs_code = item.custom_hs_code_
-            sac_code = item.custom_sac_code
-            commodity_code = "B"
+            frappe.throw(_("Item {0} must have an Item Tax Template because other items have one.").format(item.item_name))
 
         # Amounts
-        net = Decimal(str(item.net_amount))   # excl. VAT: same as amount when exclusive, VAT removed when inclusive
+        net = Decimal(str(item.net_amount))
         total_net += net
-
         # Determine VAT category and percentage
         if item.item_tax_template:
             item_tax_template = frappe.get_doc("Item Tax Template", item.item_tax_template)
@@ -533,14 +593,15 @@ def get_item_data(sales_invoice_doc, vat_rate):
         uom_code = UOM_CODES.get((item.uom or "").strip().lower(), "H87")
         invoice_line = {
             "id": str(idx),
-            "note": "Please check the invoice",
+            # "note": "Please check the invoice",
             "quantity": str(item.qty),
             "uom": uom_code,
             "line_extension_amount": str(r2(net)),
             "accounting_cost": item.cost_center,
             "name": item.item_name,
             "description": item.description or item.item_name,
-            "commodity_code": commodity_code,
+            # "commodity_code": commodity_code,
+            **({"commodity_code": commodity_code} if commodity_code else {}),
             **({"hs_code": hs_code} if hs_code else {}),
             **({"sac_code": sac_code} if sac_code else {}),
             "tax_category": get_vat_category_code(vat_category),
@@ -591,22 +652,42 @@ def get_invoice_transaction_metadata(doc):
         "is_ecommerce": bit_code[6] == "1",
         "is_export": bit_code[7] == "1",
     }
+def _bank_account_for(sales_invoice_doc, mop):
+    """Company bank account for credit-transfer codes: the Mode of Payment's account first,
+    then the company's default company Bank Account."""
+    acc_row = next(
+        (a for a in mop.accounts if a.company == sales_invoice_doc.company and a.default_account),
+        None,
+    )
+    bank_acc = None
+    if acc_row:
+        bank_acc = frappe.db.get_value(
+            "Bank Account",
+            {"account": acc_row.default_account, "is_company_account": 1},
+            ["iban", "bank_account_no", "account_name"],
+            as_dict=True,
+        )
+    if not bank_acc:
+        bank_acc = frappe.db.get_value(
+            "Bank Account",
+            {"company": sales_invoice_doc.company, "is_company_account": 1, "is_default": 1},
+            ["iban", "bank_account_no", "account_name"],
+            as_dict=True,
+        )
+    return bank_acc
+
 
 def get_payment_means(sales_invoice_doc):
-    """Build UAE e-invoicing payment_means from Sales Invoice payments.
+    """Payment means from POS payment rows, or else from the Payment Schedule's
+    Mode of Payment (does not mark the invoice paid). Code = Mode of Payment >
+    Payment Means Codes, e.g. "30 - Credit transfer" -> "30"."""
+    rows = [p.mode_of_payment for p in (sales_invoice_doc.get("payments") or []) if p.mode_of_payment]
+    if not rows:
+        rows = [p.mode_of_payment for p in (sales_invoice_doc.get("payment_schedule") or []) if p.get("mode_of_payment")]
 
-    custom_payment_means_codes on Mode of Payment is a Select like
-    "10 - Cash" / "30 - Credit transfer"; only the code before " - " is sent.
-    Payment means is mandatory except on credit notes and deemed supply (ibr-191-ae).
-    """
     payment_means_list = []
-
-    for pay_row in sales_invoice_doc.get("payments") or []:
-        if not pay_row.mode_of_payment:
-            continue
-
-        mop = frappe.get_doc("Mode of Payment", pay_row.mode_of_payment)
-
+    for mode in dict.fromkeys(rows):  # unique, keep order
+        mop = frappe.get_doc("Mode of Payment", mode)
         pm_value = (mop.get("custom_payment_means_codes") or "").strip()
         if not pm_value:
             frappe.throw(
@@ -614,55 +695,43 @@ def get_payment_means(sales_invoice_doc):
                 title=_("Payment Means Code Missing"),
             )
         payment_code = pm_value.split(" - ")[0].strip()
-
         entry = {"type_code": payment_code}
 
-        # IBAN only for bank-transfer codes, from the company's Bank Account
         if payment_code in ("30", "31", "42", "58"):
-            acc_row = next(
-                (a for a in mop.accounts if a.company == sales_invoice_doc.company and a.default_account),
-                None,
-            )
-            bank_acc = None
-            if acc_row:
-                bank_acc = frappe.db.get_value(
-                    "Bank Account",
-                    {"account": acc_row.default_account, "is_company_account": 1},
-                    ["iban", "bank_account_no", "account_name"],
-                    as_dict=True,
+            bank_acc = _bank_account_for(sales_invoice_doc, mop)
+            if not (bank_acc and (bank_acc.iban or bank_acc.bank_account_no)):
+                frappe.throw(
+                    _("Payment Means {0} needs the company's bank account (IBAN). Create a Bank Account for {1} "
+                      "with Is Company Account and Is Default ticked and the IBAN filled.").format(
+                        payment_code, sales_invoice_doc.company),
+                    title=_("Bank Account Required"),
                 )
-            if not bank_acc:
-                bank_acc = frappe.db.get_value(
-                    "Bank Account",
-                    {"company": sales_invoice_doc.company, "is_company_account": 1, "is_default": 1},
-                    ["iban", "bank_account_no", "account_name"],
-                    as_dict=True,
-                )
-            if bank_acc and (bank_acc.iban or bank_acc.bank_account_no):
-                entry["payment_account_id"] = bank_acc.iban or bank_acc.bank_account_no
-                entry["payment_account_name"] = bank_acc.account_name
+            entry["payment_account_id"] = bank_acc.iban or bank_acc.bank_account_no
+            entry["payment_account_name"] = bank_acc.account_name
 
         payment_means_list.append(entry)
 
     if not payment_means_list:
         is_credit_note = bool(sales_invoice_doc.get("is_return"))
         is_deemed = get_invoice_transaction_metadata(sales_invoice_doc).get("is_deemed")
-
         if not (is_credit_note or is_deemed):
             frappe.throw(
-                _("Payment Means is mandatory for this invoice. Please add a payment row with a "
-                  "Mode of Payment that has <b>Payment Means Codes</b> selected."),
+                _("Payment Means is mandatory for this invoice. In the <b>Terms</b> tab, set the "
+                  "<b>Mode of Payment</b> in the Payment Schedule (for example Wire Transfer), "
+                  "or add a POS payment row."),
                 title=_("Payment Means Required"),
             )
 
     return payment_means_list
-
+    
 def add_credit_note_details(invoice_doc, invoice_json):
     """Adds credit note reason code and reason to the invoice JSON if the document is a credit note with reason specified."""
     if not invoice_doc.is_return:
         return invoice_json
 
-    raw_value = invoice_doc.custom_credit_note_reason_code 
+    raw_value = invoice_doc.custom_credit_note_reason_code or ""
+    if not raw_value:
+        frappe.throw(_("Please select a Credit Note Reason Code on {0}.").format(invoice_doc.name)) 
 
     # Split code and reason from "DL8.61.1.A-Cancellation" format
     if "-" in raw_value:
@@ -679,7 +748,39 @@ def add_credit_note_details(invoice_doc, invoice_json):
     })
     
     return invoice_json
-
+def get_delivery(sales_invoice_doc, transaction_code):
+    """IBG-13 Delivery. Sent for export invoices (ibr-152-ae): deliver-to address
+    from the Shipping Address, else the Customer Address."""
+    if transaction_code != "XXXXXXX1":
+        return None
+    addr_name = sales_invoice_doc.get("shipping_address_name") or sales_invoice_doc.get("customer_address")
+    if not addr_name:
+        frappe.throw(_("Export invoices need a delivery address. Please set a Shipping Address on the invoice."))
+    addr = frappe.get_doc("Address", addr_name)
+    country_code = country_code_mapping().get((addr.country or "").lower(), "AE")
+    subdivision = (
+        get_uae_emirate_code(addr.emirate) if country_code == "AE"
+        else (addr.state or "").strip() or None
+    )
+    if country_code != "AE":
+        missing = [label for label, val in (
+            ("Address Line 1", addr.address_line1),
+            ("City", addr.city),
+            ("State / Province", subdivision),
+        ) if not val]
+        if missing:
+            frappe.throw(_("Export delivery address <b>{0}</b> is missing: {1}").format(addr.name, ", ".join(missing)))
+    out = {
+        "actual_delivery_date": str(sales_invoice_doc.posting_date),
+        "street_address": addr.address_line1,
+        "additional_street_address": addr.address_line2,
+        "city_address": addr.city,
+        "postal_zone": addr.pincode,
+        "emirates_code": subdivision,
+        "country_code": country_code,
+        "recipient_name": sales_invoice_doc.get("customer_name"),
+    }
+    return {k: v for k, v in out.items() if v not in (None, "")}
 
 def build_uae_invoice_json(invoice_number):
     """Builds the UAE / PEPPOL compliant JSON invoice payload from the Sales Invoice document."""
@@ -720,11 +821,11 @@ def build_uae_invoice_json(invoice_number):
     transaction_code = get_transaction_type_code(sales_invoice_doc)
     is_ftz = transaction_code and transaction_code.startswith("1")
     validate_receiving_party_fields(sales_invoice_doc,customer_doc,address_data,transaction_code)
-    if not address_data.phone:
-        frappe.throw(
-            _("Phone is missing in Customer Address <b>{0}</b>. Please add a phone number and submit again.").format(address_data.name),
-            title=_("Customer Phone Required"),
-        )
+    # if not address_data.phone:
+    #     frappe.throw(
+    #         _("Phone is missing in Customer Address <b>{0}</b>. Please add a phone number and submit again.").format(address_data.name),
+    #         title=_("Customer Phone Required"),
+    #     )
     receiving_party = {
                 "trade_name":  customer_doc.customer_name,
                 "peppol_id": format_peppol_id(customer_doc.custom_peppol_id or customer_doc.tax_id),
@@ -733,8 +834,12 @@ def build_uae_invoice_json(invoice_number):
                 "additional_street_address": address_data.address_line2,
                 "postal_zone": address_data.pincode,
                 # "emirates_code": address_data.emirate,
-                "emirates_code" : get_uae_emirate_code(address_data.emirate),
-                "additional_address_lines":  address_data.address_line2,
+                "emirates_code": (
+                    get_uae_emirate_code(address_data.emirate)
+                    if country_code1 == "AE"
+                    else (address_data.state or "").strip() or None
+                ),
+                # "additional_address_lines":  address_data.address_line2,
                 "country_code": country_code1 ,
                 "vat_number": customer_doc.tax_id ,
                 "legal_name":  customer_doc.customer_name,
@@ -748,7 +853,8 @@ def build_uae_invoice_json(invoice_number):
                 "contact_telephone": address_data.phone ,
                 "contact_email": address_data.email_id,
     }
-    
+    # Optional fields (phone, email, PO Box, address line 2...) are left out when empty
+    receiving_party = {k: v for k, v in receiving_party.items() if v not in (None, "")}
     identifiers = {}
 
     if customer_doc.tax_id:
@@ -795,16 +901,24 @@ def build_uae_invoice_json(invoice_number):
                 "Sales Invoice",
                 sales_invoice_doc.return_against,
             )
+        #         document_references.append({
+        #         "id": original_invoice.name,
+        #         "issue_date": str(original_invoice.posting_date),
+        #     })
 
+        # elif sales_invoice_doc.custom_return_against_for_einvoice:
+        #     document_references.append({
+        #         "id": sales_invoice_doc.custom_return_against_for_einvoice,
+        #         "issue_date": "",
+        #     })
             document_references.append({
-                "id": original_invoice.name,
+                "document_identifier": original_invoice.name,
                 "issue_date": str(original_invoice.posting_date),
             })
 
         elif sales_invoice_doc.custom_return_against_for_einvoice:
             document_references.append({
-                "id": sales_invoice_doc.custom_return_against_for_einvoice,
-                "issue_date": "",
+                "document_identifier": sales_invoice_doc.custom_return_against_for_einvoice,
             })
     invoice = {
         "document_identifier": sales_invoice_doc.name,
@@ -814,7 +928,7 @@ def build_uae_invoice_json(invoice_number):
         "document_type": get_invoice_type_code(sales_invoice_doc),
         "note":get_invoice_notes(sales_invoice_doc),
 
-        "tax_point_date":get_tax_point_date(sales_invoice_doc), #this feild is optional and having confus
+        # "tax_point_date":get_tax_point_date(sales_invoice_doc), #this feild is optional and having confus
         
         "document_currency":get_document_currency(sales_invoice_doc),
         # "currency_exchange_rate" :get_currency_exchange_rate(sales_invoice_doc),
@@ -854,12 +968,19 @@ def build_uae_invoice_json(invoice_number):
                 "currency_id": sales_invoice_doc.currency
             },
         "invoice_totals": {},
-        "metadata":get_invoice_transaction_metadata(sales_invoice_doc)
+        # "metadata":get_invoice_transaction_metadata(sales_invoice_doc)
+        "flags": get_invoice_transaction_metadata(sales_invoice_doc)
     }
     payment_means = get_payment_means(sales_invoice_doc)
+    for key in ("due_date", "tax_point_date", "invoice_period", "note"):
+        if invoice.get(key) is None:
+            invoice.pop(key, None)
     if payment_means:
         invoice["payment_means"] = payment_means
     invoice = add_credit_note_details(sales_invoice_doc, invoice)
+    delivery = get_delivery(sales_invoice_doc, transaction_code)
+    if delivery:
+        invoice["delivery"] = delivery
     exchange_rate = get_currency_exchange_rate(sales_invoice_doc)
     if exchange_rate is not None:
         invoice["currency_exchange_rate"] = exchange_rate
