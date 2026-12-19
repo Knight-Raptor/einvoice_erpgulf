@@ -49,7 +49,12 @@ then **Microvista → Generate API Keys** (the new keys are saved on the row; th
   anything else goes to the Error Log ("Microvista Reconciliation").
 
 ## 4. Fixing data without technical help
-- **E-Invoice Readiness** (E-Invoice workspace, or *Microvista → Check my data* on the settings row): every
+- **E-Invoice Readiness** has three parts. **Part 1, Setup**: a checklist of everything Microvista needs before
+  the first invoice (company, connection with a *Test now* button, VAT setup, payments, customers and items ready,
+  scheduler, webhook, email, e-invoicing switch), ticked or not, each with a Fix link. Works on a site with no
+  invoices. **Part 2, Test my setup**: pick a customer and an item; a sample invoice is built in memory with all
+  of Microvista's rules (nothing saved or sent) and shows the payload or what is missing. **Part 3, Data problems**:
+- The data problems part (E-Invoice workspace, or *Microvista → Check my data* on the settings row): every
   problem in plain words, grouped by Company setup, Customers, Items, Tax and payments, and Invoices. **Fix →**
   opens the record on the exact field (highlighted); **Fix automatically** applies the safe fixes (emirate
   from the city, extra spaces, "UAE" as country), each noted as a comment on the record.

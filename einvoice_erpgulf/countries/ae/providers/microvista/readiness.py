@@ -120,7 +120,7 @@ def customer_address_name(customer):
 
 
 def customer_addresses(customer):
-	return frappe.db.sql("""select a.name, a.address_type from `tabAddress` a join `tabDynamic Link` l on l.parent = a.name
+	return frappe.db.sql("""select a.name, a.address_type, a.is_primary_address from `tabAddress` a join `tabDynamic Link` l on l.parent = a.name
 		where l.link_doctype = 'Customer' and l.link_name = %s and a.disabled = 0""", customer, as_dict=True)
 
 
@@ -139,7 +139,12 @@ def customer_issues(customer):
 		out.append(_issue("customers", "error", "Customer", c.name, None, _("The customer has no address."),
 			_("If this is a walk-in or individual customer, tick Is B2C Customer instead (B2C is not e-invoiced).") if walk_in
 			else _("Add an address with address line, city and country (and the emirate for the UAE)."), label=label))
-	for linked in customer_addresses(customer):  # billing and shipping: any of them can be used on an invoice
+	linked_addresses = customer_addresses(customer)
+	if len(linked_addresses) > 1 and not any(x.is_primary_address for x in linked_addresses):
+		out.append(_issue("customers", "warning", "Address", next((x.name for x in linked_addresses if x.address_type == "Billing"), linked_addresses[0].name),
+			"is_primary_address", _("Several addresses, but none is the Preferred Billing Address."),
+			_("ERPNext may then put the wrong one on the invoice (for example a shipping address abroad). Tick Preferred Billing Address on the billing address."), label=label))
+	for linked in linked_addresses:  # billing and shipping: any of them can be used on an invoice
 		out += [dict(i, label=f"{label} ({linked.address_type or _('Address')})") for i in address_issues(linked.name, "customers")]
 	tax_id = c.tax_id or ""
 	in_uae = country in UAE or not country
@@ -273,7 +278,7 @@ def get_readiness(company: str):
 			_("Open it, use Microvista > Errors to see why, fix the data and click Send Invoice."), label=row.name))
 	ready = sum(1 for d in drafts if not any(i["label"] == d for i in issues if i["section"] == "invoices"))
 	return {
-		"supported": True, "company": company, "issues": issues,
+		"supported": True, "company": company, "issues": issues, "checklist": build_checklist(company, issues),
 		"counts": {"errors": sum(i["severity"] == "error" for i in issues), "warnings": sum(i["severity"] == "warning" for i in issues)},
 		"checked": {
 			"customers": frappe.db.count("Customer", {"disabled": 0}), "suppliers": frappe.db.count("Supplier", {"disabled": 0}),
@@ -374,3 +379,153 @@ def explain(text):
 		if re.search(pattern, text or "", re.I):
 			return meaning, todo
 	return None, None
+
+
+# ---------------------------------------------------------------- setup checklist (part 1)
+def _step(group, title, ok, detail="", why="", doctype=None, name=None, field=None, level="missing", action=None):
+	return {"group": group, "title": title, "status": "ok" if ok else level, "detail": detail, "why": why,
+		"doctype": doctype, "name": name, "field": field, "action": action}
+
+
+def build_checklist(company, issues):
+	"""Everything Microvista needs before the first invoice, in setup order, ticked or not.
+	Works on a site with no invoices at all."""
+	c = frappe.get_doc("Company", company)
+	steps = []
+	G1, G2, G3, G4, G5, G6, G7 = (_("1. App"), _("2. Company"), _("3. Microvista connection"), _("4. VAT setup"),
+		_("5. Payments"), _("6. Customers and items"), _("7. Running in the background"))
+
+	fields = frappe.db.count("Custom Field", {"module": "E-Invoice"})
+	steps.append(_step(G1, _("E-invoicing fields installed"), fields > 50, _("{0} fields").format(fields),
+		_("The app adds the fields the payload is built from. If they are missing, run bench migrate.")))
+
+	steps.append(_step(G2, _("Company country is United Arab Emirates"), c.country == "United Arab Emirates", c.country,
+		_("Picks the UAE (PINT-AE) rules."), "Company", c.name, "country"))
+	steps.append(_step(G2, _("Company TRN"), is_trn(c.tax_id), c.tax_id or _("missing"), TRN_HELP, "Company", c.name, "tax_id"))
+	steps.append(_step(G2, _("Trade licence number"), bool(c.get("custom_trade_license_number")), c.get("custom_trade_license_number") or _("missing"),
+		_("Seller legal registration. Microvista refuses every invoice without it."), "Company", c.name, "custom_trade_license_number"))
+	reg = LEGAL_REGISTRATION_TYPES.get(c.get("custom_legal_registration_identifier_type") or "")
+	steps.append(_step(G2, _("Trade licence type and issuing authority"), bool(reg) and (reg != "TL" or bool(c.get("custom_legal_registration_authority"))),
+		f'{c.get("custom_legal_registration_identifier_type") or ""} / {c.get("custom_legal_registration_authority") or _("no authority")}',
+		_("For example Commercial/Trade license, Department of Economy and Tourism (DET)."), "Company", c.name, "custom_legal_registration_authority"))
+	address = company_address(company)
+	address = address[0] if address else None
+	a = frappe.db.get_value("Address", address, ["address_line1", "city", "emirate", "country"], as_dict=True) if address else None
+	steps.append(_step(G2, _("Company address with emirate"), bool(a and a.address_line1 and a.city and (a.emirate or a.country not in UAE)),
+		f"{a.address_line1}, {a.city}, {a.emirate or _('no emirate')}" if a else _("no address"),
+		_("Seller address in the payload; a UAE address needs its emirate."), "Address" if address else "Company", address or c.name, "emirate" if address else None))
+
+	s = frappe.db.get_value("E-Invoice Provider Settings", {"company": company, "provider": PROVIDER},
+		["name", "enabled", "base_url", "client_id", "participant_id", "last_test_status", "custom_environment", "webhook_url"], as_dict=True)
+	steps.append(_step(G3, _("Microvista settings for this company"), bool(s and s.enabled),
+		f"{s.name} ({s.custom_environment}, {_('enabled') if s.enabled else _('not enabled')})" if s else _("missing"),
+		_("E-Invoice Provider Settings: one row per environment, only one enabled."), "E-Invoice Provider Settings", s.name if s else None))
+	if s:
+		doc = frappe.get_doc("E-Invoice Provider Settings", s.name)
+		steps.append(_step(G3, _("Base URL"), bool(s.base_url), s.base_url or _("missing"), _("Sandbox: https://sandbox-api-ae.microvistatech.com"),
+			"E-Invoice Provider Settings", s.name, "base_url"))
+		steps.append(_step(G3, _("API Key and Secret Key"), bool(doc.get_password("api_key", raise_exception=False) and doc.get_password("api_secret", raise_exception=False)),
+			_("saved") if doc.get_password("api_key", raise_exception=False) else _("missing"), _("From the Microvista portal: Settings, Manage API Access."),
+			"E-Invoice Provider Settings", s.name, "api_key"))
+		steps.append(_step(G3, _("Client Code"), bool(s.client_id), s.client_id or _("missing"), _("From the Microvista portal: Settings, Account."),
+			"E-Invoice Provider Settings", s.name, "client_id"))
+		steps.append(_step(G3, _("TIN matches the company TRN"), is_tin(s.participant_id or "") and (s.participant_id == tin_from_trn(c.tax_id)),
+			s.participant_id or _("missing"), _("The TIN is the first 10 digits of the TRN."), "E-Invoice Provider Settings", s.name, "participant_id"))
+		steps.append(_step(G3, _("Connection tested (Verify Token)"), s.last_test_status == "Passed", s.last_test_status or _("never"),
+			_("Logs in to Microvista with the keys above."), "E-Invoice Provider Settings", s.name, action="verify_token"))
+
+	vat5 = frappe.db.sql("""select t.name from `tabSales Taxes and Charges Template` t join `tabSales Taxes and Charges` r on r.parent = t.name
+		where t.company = %s and t.disabled = 0 and r.rate = 5 limit 1""", company, pluck=True)
+	steps.append(_step(G4, _("Sales tax template with VAT 5%"), bool(vat5), vat5[0] if vat5 else _("missing"),
+		_("Used on standard rated invoices; the VAT on the invoice must match the VAT category."), "Sales Taxes and Charges Template", vat5[0] if vat5 else None))
+	tpl_missing = [i for i in issues if i["section"] == "tax" and i["doctype"] == "Item Tax Template" and i["field"] == "custom_vat_category"]
+	steps.append(_step(G4, _("VAT category on item tax templates"), not tpl_missing,
+		_("all set") if not tpl_missing else _("{0} without a category").format(len(tpl_missing)),
+		_("Each template tells Microvista S, Z, E, AE, O or N."), "Item Tax Template", tpl_missing[0]["name"] if tpl_missing else None, "custom_vat_category"))
+	steps.append(_step(G4, _("Default VAT category on invoices"), True, frappe.get_meta("Sales Invoice").get_field("custom_vat_category").default or "",
+		_("Change it on the invoice for zero rated, exempt, export and so on."), level="info"))
+
+	no_code = [i for i in issues if i["section"] == "tax" and i["doctype"] == "Mode of Payment"]
+	steps.append(_step(G5, _("Payment means code on payment modes"), not no_code, _("all set") if not no_code else _("{0} to check").format(len(no_code)),
+		_("Used when an invoice has payments (POS); otherwise 1 - Instrument not defined is sent."), "Mode of Payment",
+		no_code[0]["name"] if no_code else None, "custom_payment_means_codes", level="warning"))
+	iban = [i for i in issues if i["doctype"] == "Bank Account"]
+	steps.append(_step(G5, _("Bank IBAN for credit transfer"), not iban, _("not needed or set") if not iban else _("missing"),
+		_("Needed when a payment mode uses 30 - Credit transfer."), "Bank Account", None, "iban"))
+
+	customers = frappe.get_all("Customer", filters={"disabled": 0, "custom_is_b2c_customer": 0}, pluck="name")
+	bad = {i["name"] for i in issues if i["section"] == "customers" and i["severity"] == "error" and i["doctype"] == "Customer"}
+	bad |= {frappe.db.get_value("Dynamic Link", {"parent": i["name"], "link_doctype": "Customer"}, "link_name")
+		for i in issues if i["section"] == "customers" and i["severity"] == "error" and i["doctype"] == "Address"}
+	ready = len([x for x in customers if x not in bad])
+	steps.append(_step(G6, _("Customers ready"), ready == len(customers), _("{0} of {1} ready").format(ready, len(customers)),
+		_("TRN, address with emirate, licence number for foreign buyers. See the Customers list below."), "Customer", None, level="warning"))
+	items = frappe.db.count("Item", {"disabled": 0, "is_sales_item": 1})
+	no_hs = frappe.db.count("Item", {"disabled": 0, "is_sales_item": 1, "is_stock_item": 1, "custom_hs_code_": ["is", "not set"]})
+	steps.append(_step(G6, _("Items with HS code (recommended)"), not no_hs, _("{0} of {1} sales items without HS code").format(no_hs, items) if no_hs else _("all set"),
+		_("Not required by Microvista; needed only when an item is marked Goods."), "Item", None, "custom_hs_code_", level="info"))
+
+	from frappe.utils.scheduler import is_scheduler_inactive
+	steps.append(_step(G7, _("Scheduler running"), not is_scheduler_inactive(), "",
+		_("Updates the status every 5 minutes and fetches received invoices every 30 minutes.")))
+	public = frappe.utils.get_url().startswith("https://")
+	steps.append(_step(G7, _("Webhook subscribed"), bool(s and s.webhook_url) and public,
+		(s.webhook_url if s and s.webhook_url else _("not subscribed")) + ("" if public else _(" (this site has no public https address)")),
+		_("Instant status updates. Needs a public https address; the 5 minute check works without it."),
+		"E-Invoice Provider Settings", s.name if s else None, level="warning"))
+	email = frappe.db.exists("Email Account", {"enable_outgoing": 1})
+	steps.append(_step(G7, _("Outgoing email (for rejection alerts)"), bool(email), _("set") if email else _("not set"),
+		_("Without it the alert still shows in ERPNext, but no email is sent."), "Email Account", None, level="warning"))
+	steps.append(_step(G7, _("E-invoicing switched on for the company"), bool(c.get("custom_einvoice_enabled")),
+		_("on") if c.get("custom_einvoice_enabled") else _("off"), _("Switch it on when everything above is ready."),
+		"Company", c.name, "custom_einvoice_enabled", level="warning"))
+	return steps
+
+
+# ---------------------------------------------------------------- test my setup (part 2)
+@frappe.whitelist()
+def test_setup(company: str, customer: str, item: str, qty: float = 1, rate: float = 100,
+		taxes_template: str | None = None, vat_category: str | None = None):
+	"""Build a sample invoice in memory (nothing is saved or sent) and run Microvista's rules on it."""
+	frappe.has_permission("Sales Invoice", "read", throw=True)
+	si = frappe.new_doc("Sales Invoice")
+	si.update({"company": company, "customer": customer, "posting_date": frappe.utils.today(),
+		"due_date": frappe.utils.add_days(frappe.utils.today(), 30), "update_stock": 0,
+		"custom_vat_category": vat_category or "S - Standard rated"})
+	si.append("items", {"item_code": item, "qty": frappe.utils.flt(qty) or 1, "rate": frappe.utils.flt(rate) or 100})
+	messages_before = len(frappe.local.message_log)
+	try:
+		si.set_missing_values()
+		primary = frappe.db.get_value("Customer", customer, "customer_primary_address")
+		if primary:  # the address a correctly set up invoice uses
+			si.customer_address = primary
+		template = taxes_template or (frappe.db.sql("""select t.name from `tabSales Taxes and Charges Template` t
+			join `tabSales Taxes and Charges` r on r.parent = t.name where t.company = %s and t.disabled = 0 and r.rate = 5 limit 1""", company, pluck=True) or [None])[0]
+		if template:
+			from erpnext.controllers.accounts_controller import get_taxes_and_charges
+			si.taxes_and_charges = template
+			si.set("taxes", get_taxes_and_charges("Sales Taxes and Charges Template", template))
+		si.calculate_taxes_and_totals()
+	except Exception as e:
+		del frappe.local.message_log[messages_before:]
+		return {"ok": False, "issues": [{"problem": _("ERPNext could not make the sample invoice: {0}").format(frappe.utils.strip_html(str(e)))}]}
+	si.name = "SETUP-TEST"
+	tin = frappe.db.get_value("E-Invoice Provider Settings", {"company": company, "provider": PROVIDER, "enabled": 1}, "participant_id") \
+		or tin_from_trn(frappe.db.get_value("Company", company, "tax_id"))
+	found = []
+	payload = None
+	try:
+		payload = invoice_json.sales_payload(si, tin, issues_out=found)
+	except frappe.ValidationError:
+		pass
+	finally:
+		del frappe.local.message_log[messages_before:]
+	summary = None
+	if payload:
+		inv, det = payload["invoice"], payload["invoiceDetail"]
+		summary = {"type": inv["invoiceTypeCode"], "seller": payload["seller"]["name"], "seller_trn": payload["seller"]["vatIdentifier"],
+			"buyer": payload["buyer"]["buyerName"], "buyer_endpoint": payload["buyer"]["electronicAddress"],
+			"net": det["invoiceTotalAmountWithoutTax"], "vat": det["invoiceTotalTaxAmount"], "total": det["invoiceTotalAmountWithTax"]}
+	return {"ok": payload is not None, "summary": summary, "payload": payload,
+		"issues": [{"problem": p["message"], "doctype": p["doctype"] if p["name"] != "SETUP-TEST" else None,
+			"name": p["name"] if p["name"] != "SETUP-TEST" else None, "field": p["field"]} for p in found]}

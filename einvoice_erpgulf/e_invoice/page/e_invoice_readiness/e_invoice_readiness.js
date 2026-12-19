@@ -30,6 +30,12 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 		change: () => last && render(last),
 	});
 	const expanded = new Set();
+	body.on("click", "[data-einvoice-fix]", function (e) {
+		e.preventDefault();
+		e.stopPropagation();
+		const f = $(this).data("einvoice-fix");
+		open_record(f);
+	});
 	const fix_btn = page.add_button(__("Fix automatically"), () => fix_all());
 
 	function load() {
@@ -58,6 +64,8 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 			<div class="text-muted small" style="margin-top:4px">${__("Checked: the company, {0} customers with all their addresses, {1} suppliers, {2} sales items, tax templates, payment modes and {3} draft invoices.", [c.customers, c.suppliers, c.items, c.drafts])}</div>
 			${pct === null ? "" : `<div class="progress" style="height:8px;margin-top:10px"><div class="progress-bar ${pct === 100 ? "bg-success" : "bg-warning"}" style="width:${pct}%"></div></div>`}
 		</div>`;
+		html += setup_html(data.checklist || []) + test_html() + `<h4 style="margin:24px 0 4px">${__("Part 3: Data problems")}</h4>
+			<div class="text-muted small" style="margin-bottom:10px">${__("Customers, suppliers, items and invoices that need fixing. Use the filter and search above.")}</div>`;
 		const mode = show.get_value(), needle = (search.get_value() || "").toLowerCase();
 		const visible = (i) => (mode === __("Must fix only") ? i.severity === "error" : mode === __("Recommended only") ? i.severity === "warning" : true)
 			&& (!needle || `${i.label} ${i.name} ${i.problem}`.toLowerCase().includes(needle));
@@ -78,6 +86,20 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 			</div>`;
 		}
 		body.html(html);
+		body.find("[data-step-open]").on("click", function () {
+			const st = data.checklist[$(this).data("step-open")];
+			open_record({ doctype: st.doctype, name: st.name, field: st.field });
+		});
+		body.find("[data-step-verify]").on("click", function () {
+			const st = data.checklist[$(this).data("step-verify")];
+			frappe.call({ method: "einvoice_erpgulf.core.verify_token.verify_auth", args: { provider_settings: st.name }, freeze: true,
+				freeze_message: __("Logging in to Microvista...") }).then((r) => {
+				frappe.show_alert({ message: r.message && r.message.status === "success" ? __("Connected to Microvista") : __("Could not log in to Microvista"),
+					indicator: r.message && r.message.status === "success" ? "green" : "red" });
+				load();
+			});
+		});
+		bind_test();
 		body.find("[data-fix-open]").on("click", function () {
 			const i = data.issues[$(this).data("fix-open")];
 			open_record(i);
@@ -89,6 +111,65 @@ frappe.pages["e-invoice-readiness"].on_page_load = function (wrapper) {
 		body.find("[data-fix-auto]").on("click", function () {
 			const i = data.issues[$(this).data("fix-auto")];
 			run_fixes([i]);
+		});
+	}
+
+	function setup_html(steps) {
+		const esc = frappe.utils.escape_html;
+		const icon = { ok: "✅", missing: "❌", warning: "⚠️", info: "ℹ️" };
+		const done = steps.filter((s) => s.status === "ok").length, must = steps.filter((s) => s.status === "missing").length;
+		let html = `<h4 style="margin:8px 0 4px">${__("Part 1: Setup")}</h4>
+			<div class="text-muted small" style="margin-bottom:10px">${__("Everything Microvista needs before the first invoice. {0} of {1} done{2}.", [done, steps.length,
+				must ? __(", {0} still missing", [must]) : ""])}</div><div class="frappe-card" style="padding:6px 16px;margin-bottom:12px">`;
+		let group = null;
+		steps.forEach((st, idx) => {
+			if (st.group !== group) {
+				group = st.group;
+				html += `<div style="font-weight:600;margin:12px 0 4px">${esc(group)}</div>`;
+			}
+			const btn = st.action === "verify_token" && st.name
+				? `<button class="btn btn-xs btn-default" data-step-verify="${idx}">${__("Test now")}</button>`
+				: st.status !== "ok" && st.doctype ? `<button class="btn btn-xs btn-primary" data-step-open="${idx}">${__("Fix")} &rarr;</button>` : "";
+			html += `<div style="display:flex;align-items:flex-start;gap:10px;padding:6px 0;border-top:1px solid var(--border-color)">
+				<div style="width:22px">${icon[st.status]}</div>
+				<div style="flex:1"><div>${esc(st.title)} <span class="text-muted">${st.detail ? "· " + esc(String(st.detail)) : ""}</span></div>
+				${st.why ? `<div class="text-muted small">${esc(st.why)}</div>` : ""}</div>
+				<div style="white-space:nowrap">${btn}</div></div>`;
+		});
+		return html + "</div>";
+	}
+
+	function test_html() {
+		return `<h4 style="margin:24px 0 4px">${__("Part 2: Test my setup")}</h4>
+			<div class="text-muted small" style="margin-bottom:10px">${__("Builds a sample invoice in memory with Microvista's rules. Nothing is saved or sent.")}</div>
+			<div class="frappe-card einv-test" style="padding:14px 16px;margin-bottom:12px">
+				<div class="row"><div class="col-sm-4 einv-customer"></div><div class="col-sm-4 einv-item"></div>
+				<div class="col-sm-2 einv-rate"></div><div class="col-sm-2" style="padding-top:26px"><button class="btn btn-sm btn-primary einv-run">${__("Run test")}</button></div></div>
+				<div class="einv-result" style="margin-top:8px"></div></div>`;
+	}
+
+	function bind_test() {
+		const $t = body.find(".einv-test");
+		const make = (cls, df) => frappe.ui.form.make_control({ parent: $t.find(cls), df, render_input: true });
+		const customer = make(".einv-customer", { fieldtype: "Link", options: "Customer", label: __("Customer"), fieldname: "customer" });
+		const item = make(".einv-item", { fieldtype: "Link", options: "Item", label: __("Item"), fieldname: "item" });
+		const rate = make(".einv-rate", { fieldtype: "Currency", label: __("Rate"), fieldname: "rate", default: 100 });
+		rate.set_value(100);
+		$t.find(".einv-run").on("click", () => {
+			if (!customer.get_value() || !item.get_value()) return frappe.msgprint(__("Pick a customer and an item."));
+			frappe.call({ method: READINESS_API + "test_setup", args: { company: company.get_value(), customer: customer.get_value(),
+				item: item.get_value(), rate: rate.get_value() }, freeze: true, freeze_message: __("Building a sample invoice...") }).then((r) => {
+				const res = r.message, esc = frappe.utils.escape_html;
+				if (res.ok) {
+					const s = res.summary;
+					$t.find(".einv-result").html(`<div class="alert alert-success" style="margin:0">✅ ${__("This invoice passes Microvista's rules.")}<br>
+						<span class="small">${__("Type {0} · seller {1} (TRN {2}) · buyer {3} (endpoint {4}) · net {5}, VAT {6}, total {7}", [s.type, esc(s.seller), s.seller_trn || "-", esc(s.buyer), s.buyer_endpoint, s.net, s.vat, s.total])}</span>
+						<details style="margin-top:6px"><summary class="small">${__("Show the payload")}</summary><pre style="max-height:300px;overflow:auto;font-size:11px">${esc(JSON.stringify(res.payload, null, 2))}</pre></details></div>`);
+				} else {
+					$t.find(".einv-result").html(`<div class="alert alert-danger" style="margin:0">❌ ${__("This invoice would be stopped:")}<ul style="margin:4px 0 0">${res.issues.map((i, k) =>
+						`<li>${esc(i.problem)}${i.doctype ? ` <a href="#" data-einvoice-fix='${esc(JSON.stringify({ doctype: i.doctype, name: i.name, field: i.field }))}'>${__("Fix")} &rarr;</a>` : ""}</li>`).join("")}</ul></div>`);
+				}
+			});
 		});
 	}
 
