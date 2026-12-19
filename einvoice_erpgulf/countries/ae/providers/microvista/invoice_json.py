@@ -43,6 +43,10 @@ FLAG_FREE_ZONE, FLAG_DEEMED, FLAG_MARGIN, FLAG_SUMMARY, FLAG_CONTINUOUS, FLAG_AG
 
 # Categories whose lines keep their VAT rate but carry no VAT amount (PINT-AE).
 NO_VAT_AMOUNT = ("AE", "N")
+# Microvista sandbox (Dec 2026): exempt / not subject lines must carry no rate at all, reverse
+# charge and margin scheme lines must carry the standard rate.
+NO_RATE = ("E", "O")
+STANDARD_VAT_RATE = 5
 
 # VAT category -> suffix of Microvista's taxable*/taxAmount* totals
 CATEGORY_TOTALS = {
@@ -227,7 +231,7 @@ def _address(address):
 	}
 
 
-def seller_block(company, address, tin, problems):
+def seller_block(company, address, tin, problems, type_code=TAX_INVOICE):
 	reg_type, reg_no, authority, passport_country = _legal_registration(company, problems, _("Company"))
 	if not (reg_type and reg_no):
 		# Mandatory for the seller in Microvista's attribute file (and refused by its API without it).
@@ -247,7 +251,8 @@ def seller_block(company, address, tin, problems):
 		"legalRegistrationIdentifier": reg_no,
 		"authorityName": authority,
 		"passportIssuingCountryCode": passport_country,
-		"vatIdentifier": company.get("tax_id") or "",
+		# Microvista refuses the seller TRN on an out-of-scope invoice (480 / 81); the TIN identifies it.
+		"vatIdentifier": "" if type_code in (COMMERCIAL_INVOICE, COMMERCIAL_CREDIT_NOTE) else (company.get("tax_id") or ""),
 		"tin": tin,
 		"electronicAddress": tin,
 		"addressLine1": a["line1"],
@@ -351,8 +356,10 @@ def item_block(idx, item, tax, conversion_rate, problems):
 
 	net_amount = money(item.net_amount)
 	vat = 0 if tax["category"] in NO_VAT_AMOUNT else r2(net_amount * flt(tax["rate"]) / 100)
-	gross_price = money(item.get("price_list_rate") or item.rate)
 	net_price = money(item.net_rate)
+	# Microvista (aligned-ibrp-004): net price = gross price - discount, exactly. The price list
+	# rate can be in another currency or below the net rate, so it never goes under the net price.
+	gross_price = max(money(item.get("price_list_rate") or item.rate), net_price)
 	return {
 		**BLANK_ITEM,
 		"invoiceLineIdentifier": str(idx),
@@ -371,7 +378,7 @@ def item_block(idx, item, tax, conversion_rate, problems):
 		"invoicedQuantityUnitOfMeasureCode": uom_to_unece(item.get("uom")),
 		"invoiceLineNetAmount": net_amount,
 		"invoicedItemTaxCategoryCode": tax["category"],
-		"invoicedItemTaxRate": flt(tax["rate"]),
+		"invoicedItemTaxRate": None if tax["category"] in NO_RATE else flt(tax["rate"]),
 		"vatLineAmount": vat,
 		"vatLineAmountInAED": r2(vat * conversion_rate),
 		"invoiceLineAmountInAED": r2((net_amount + vat) * conversion_rate),
@@ -466,6 +473,9 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 		problems.append(issue(_("Frequency of Billing is required for a summary invoice."), field="custom_frequency_billing_code_list"))
 	if flags[FLAG_AGENT] == "1" and not principal:
 		problems.append(issue(_("Principal TRN is required for Disclosed Agent Billing."), field="custom_principal_id"))
+	elif principal and not is_trn(principal):
+		# Microvista rule ibr-132-ae: the principal is identified by its 15-digit TRN, not the TIN.
+		problems.append(issue(_("Principal TRN must be the 15-digit TRN (starts with 1, ends with 03)."), field="custom_principal_id"))
 	if any(t["category"] == "AE" for t in line_taxes) and not customer.get("tax_id"):
 		problems.append(issue(_("Customer: TRN (Tax ID) is required for a reverse charge invoice."), customer, "tax_id"))
 	if type_code in (COMMERCIAL_INVOICE, COMMERCIAL_CREDIT_NOTE) and "1" in (flags[FLAG_SUMMARY], flags[FLAG_MARGIN], flags[FLAG_DEEMED]):
@@ -513,7 +523,7 @@ def build_payload(doc, company, customer, company_address, customer_address, lin
 
 	payload = {
 		"invoice": invoice,
-		"seller": seller_block(company, company_address, tin, problems),
+		"seller": seller_block(company, company_address, tin, problems, type_code),
 		"buyer": buyer_block(customer, customer_address, flags, type_code, problems),
 		"invoiceDetail": detail,
 		"delivery": delivery_block(shipping_address or customer_address, flags, problems),
@@ -564,6 +574,8 @@ def _line_tax(doc, item, default_rate):
 		rate = source.taxes[0].tax_rate
 	if category in ("Z", "E", "O"):
 		rate = 0
+	elif category in NO_VAT_AMOUNT and not flt(rate):
+		rate = STANDARD_VAT_RATE  # no VAT is charged, but the line shows the standard rate
 
 	tax = {"category": category, "rate": flt(rate)}
 	if category == "E" and source.get("custom_vat_exemption_reason_code"):

@@ -91,6 +91,15 @@ def test_tax_rounded_per_category_not_per_line():
 	assert p["invoiceDetail"]["invoiceTotalAmountWithTax"] == 10.49
 
 
+def test_net_price_is_gross_minus_discount():
+	usd = item(1, 100, 100); usd.price_list_rate = 27.23  # AED price list on a USD invoice
+	line = build(invoice([usd]), [STANDARD])["items"][0]
+	assert line["itemGrossPrice"] == line["itemNetPrice"] + line["itemPriceDiscount"] == 100
+	disc = item(1, 90, 90); disc.price_list_rate = 100
+	line = build(invoice([disc]), [STANDARD])["items"][0]
+	assert (line["itemGrossPrice"], line["itemPriceDiscount"], line["itemNetPrice"]) == (100, 10, 90)
+
+
 def test_mixed_categories():
 	p = build(invoice([item(1, 100, 100), item(1, 50, 50)]), [STANDARD, {"category": "Z", "rate": 0}])
 	d = p["invoiceDetail"]
@@ -131,7 +140,11 @@ def test_ae_and_n_keep_rate_with_zero_vat():
 
 def test_commercial_invoice_types():
 	out_of_scope = [{"category": "O", "rate": 0}]
-	assert build(invoice([item(1, 10, 10)]), out_of_scope)["invoice"]["invoiceTypeCode"] == "480"
+	p = build(invoice([item(1, 10, 10)]), out_of_scope)
+	assert p["invoice"]["invoiceTypeCode"] == "480"
+	# Microvista sandbox: no seller TRN on 480, and no VAT rate on O / E lines
+	assert p["seller"]["vatIdentifier"] == "" and p["seller"]["tin"] == "1000001666"
+	assert p["items"][0]["invoicedItemTaxRate"] is None
 	exempt = {"category": "E", "rate": 0, "exemption_code": "DL8.46.2", "exemption_text": "Residential"}
 	assert build(invoice([item(1, 10, 10)] * 2), [exempt, {"category": "O", "rate": 0}])["invoice"]["invoiceTypeCode"] == "480"
 	assert build(invoice([item(1, 10, 10)] * 2), [exempt, STANDARD])["invoice"]["invoiceTypeCode"] == "380"
@@ -163,6 +176,8 @@ def test_required_fields_for_agent_and_free_zone():
 		except Exception:
 			continue
 		raise AssertionError("missing principal / FZ beneficiary must stop the build")
+	must_fail(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXX1X : Disclosed agent billing",
+		custom_principal_id="1005118025"), [STANDARD])  # a TIN is not enough (ibr-132-ae)
 	agent = build(invoice([item(1, 10, 10)], custom_invoice_transaction_type_code="XXXXX1X : Disclosed agent billing",
 		custom_principal_id="100000000000003"), [STANDARD])
 	assert agent["invoice"]["principleID"] == "100000000000003"
